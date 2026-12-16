@@ -9,7 +9,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_-]+$"
         },
         "displayName": {
           "type": "string",
@@ -105,7 +105,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_-]+$"
         },
         "displayName": {
           "type": "string",
@@ -173,7 +173,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_-]+$"
         },
         "mode": {
           "type": "string",
@@ -220,13 +220,13 @@
           "type": "string",
           "minLength": 6,
           "maxLength": 6,
-          "pattern": "^[A-Z0-9]{6}$"
+          "pattern": "^[0-9]{6}$"
         },
         "hostClientId": {
           "type": "string",
           "minLength": 4,
           "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_-]+$"
         },
         "status": {
           "type": "string",
@@ -271,6 +271,10 @@
         "roundSeq": {
           "type": "integer"
         },
+        "latestResultId": {
+          "type": "string",
+          "maxLength": 64
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -296,6 +300,7 @@
         "currentRoundIdx",
         "matchSeed",
         "roundSeq",
+        "latestResultId",
         "createdAt",
         "updatedAt"
       ]
@@ -309,13 +314,13 @@
           "type": "string",
           "minLength": 4,
           "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_-]+$"
         },
         "roomCode": {
           "type": "string",
           "minLength": 6,
           "maxLength": 6,
-          "pattern": "^[A-Z0-9]{6}$"
+          "pattern": "^[0-9]{6}$"
         },
         "nickname": {
           "type": "string",
@@ -436,6 +441,50 @@
         "joinedAt",
         "updatedAt"
       ]
+    },
+    "ClassroomRoundResult": {
+      "title": "ClassroomRoundResult",
+      "description": "Host-published authoritative round standings and elimination outcomes synced to all participants.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[0-9]{6}$"
+        },
+        "roundSeq": { "type": "integer" },
+        "roundIndex": { "type": "integer" },
+        "totalRounds": { "type": "integer" },
+        "stageId": {
+          "type": "string",
+          "enum": ["obstacle_sprint", "whirly_seesaw", "hex_drop", "jump_sweeper", "crown_blitz"]
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["solo_knockout", "team_cumulative"]
+        },
+        "isFinalRound": { "type": "boolean" },
+        "winnerName": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "winnerTeamId": { "type": "integer" },
+        "participants": { "type": "array" },
+        "teamStandings": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "roomCode",
+        "roundSeq",
+        "roundIndex",
+        "totalRounds",
+        "stageId",
+        "mode",
+        "isFinalRound",
+        "winnerName",
+        "winnerTeamId",
+        "participants",
+        "teamStandings",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -453,11 +502,15 @@
     },
     "/rooms/{roomCode}": {
       "schema": { "$ref": "#/entities/ClassroomRoom" },
-      "description": "Teacher-created classroom game room keyed by random 6-character code."
+      "description": "Teacher-created classroom game room keyed by random 6-digit numeric code."
     },
     "/rooms/{roomCode}/members/{clientId}": {
       "schema": { "$ref": "#/entities/ClassroomMember" },
       "description": "Participants joined inside a classroom game room."
+    },
+    "/rooms/{roomCode}/results/{resultId}": {
+      "schema": { "$ref": "#/entities/ClassroomRoundResult" },
+      "description": "Authoritative round rankings and eliminations published by the room host."
     }
   }
 }

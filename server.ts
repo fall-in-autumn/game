@@ -21,7 +21,6 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ALL_STAGE_IDS: StageId[] = [
   'obstacle_sprint',
   'whirly_seesaw',
@@ -54,13 +53,10 @@ const rooms = new Map<string, ServerRoom>();
 
 function generateRoomCode(): string {
   for (let attempt = 0; attempt < 40; attempt++) {
-    let code = '';
-    for (let i = 0; i < 6; i++) {
-      code += ROOM_CODE_ALPHABET[crypto.randomInt(ROOM_CODE_ALPHABET.length)];
-    }
+    const code = String(crypto.randomInt(100000, 1000000));
     if (!rooms.has(code)) return code;
   }
-  return `R${Date.now().toString(36).slice(-5).toUpperCase()}`;
+  return String(100000 + (Date.now() % 900000));
 }
 
 function sanitizeNickname(raw: unknown, fallback: string): string {

@@ -13,8 +13,11 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, sanitizeAppearance, sanitizeDisplayName } from '../firebase';
+import { auth, db, OperationType, sanitizeAppearance, sanitizeDisplayName } from '../firebase';
 import {
+  AuthoritativeParticipantResult,
+  AuthoritativeRoundResult,
+  AuthoritativeTeamStanding,
   RemoteRunnerMotion,
   RoomMatchSettings,
   RoomMember,
@@ -25,6 +28,7 @@ import {
   buildPlaylist,
   CharacterAppearance,
   DEFAULT_MATCH_CONFIG,
+  RoundSummary,
   StageId,
   STAGES,
 } from './types';
@@ -34,6 +38,7 @@ export interface RoomClientCallbacks {
   onState: (room: RoomSnapshot) => void;
   onGameStart: (room: RoomSnapshot) => void;
   onRoundAdvance: (room: RoomSnapshot) => void;
+  onAuthoritativeRoundResult: (result: AuthoritativeRoundResult) => void;
   onPodiumOpen: (room: RoomSnapshot) => void;
   onMotions: (motions: RemoteRunnerMotion[]) => void;
   onClosed: (reason: string) => void;
@@ -41,16 +46,12 @@ export interface RoomClientCallbacks {
   onConnectionChange: (connected: boolean) => void;
 }
 
-const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const VALID_STAGE_IDS: StageId[] = STAGES.map((s) => s.id);
-const MOTION_THROTTLE_MS = 1150;
+const MOTION_THROTTLE_MS = 650;
 
 function randomRoomCode(): string {
-  let code = '';
-  for (let i = 0; i < 6; i++) {
-    code += ROOM_CODE_ALPHABET[Math.floor(Math.random() * ROOM_CODE_ALPHABET.length)];
-  }
-  return code;
+  const codeNum = 100000 + Math.floor(Math.random() * 900000);
+  return String(codeNum);
 }
 
 function randomClientId(): string {
@@ -62,6 +63,24 @@ function randomClientId(): string {
 function clamp(val: number, min: number, max: number): number {
   if (!Number.isFinite(val)) return 0;
   return Math.max(min, Math.min(max, val));
+}
+
+function logRoomFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string
+): void {
+  const errInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    operationType,
+    path,
+    authInfo: {
+      userId: auth.currentUser?.uid ?? null,
+      email: auth.currentUser?.email ?? null,
+      emailVerified: auth.currentUser?.emailVerified ?? null,
+    },
+  };
+  console.error('Firestore Room Error:', JSON.stringify(errInfo));
 }
 
 function sanitizeRoomSettings(settings: RoomMatchSettings): RoomMatchSettings {
@@ -100,6 +119,7 @@ interface InternalRoomMeta {
   currentRoundIdx: number;
   matchSeed: number;
   roundSeq: number;
+  latestResultId: string;
 }
 
 export class ClassroomRoomClient {
@@ -115,11 +135,13 @@ export class ClassroomRoomClient {
 
   private lastStatus: RoomStatus | 'closed' | null = null;
   private lastRoundSeq = -1;
+  private lastAppliedResultId = '';
 
-  // Quota-safe motion throttling
+  // Quota-safe motion throttling + guaranteed critical state flush
   private lastMotionSentAt = 0;
   private lastSentMotion: Omit<RemoteRunnerMotion, 'clientId'> | null = null;
   private motionWriteInFlight = false;
+  private pendingCriticalMotion: Omit<RemoteRunnerMotion, 'clientId'> | null = null;
 
   constructor(callbacks: RoomClientCallbacks) {
     this.callbacks = callbacks;
@@ -145,8 +167,10 @@ export class ClassroomRoomClient {
     this.membersMap.clear();
     this.lastStatus = null;
     this.lastRoundSeq = -1;
+    this.lastAppliedResultId = '';
     this.lastMotionSentAt = 0;
     this.lastSentMotion = null;
+    this.pendingCriticalMotion = null;
   }
 
   private buildSnapshot(): RoomSnapshot | null {
@@ -181,8 +205,72 @@ export class ClassroomRoomClient {
       playlist: this.roomMeta.playlist,
       currentRoundIdx: this.roomMeta.currentRoundIdx,
       matchSeed: this.roomMeta.matchSeed,
+      latestResultId: this.roomMeta.latestResultId,
       members,
     };
+  }
+
+  private async fetchAndEmitRoundResult(
+    roomCode: string,
+    resultId: string,
+    openPodiumAfter: RoomSnapshot | null
+  ): Promise<void> {
+    try {
+      const snap = await getDoc(doc(db, 'rooms', roomCode, 'results', resultId));
+      if (snap.exists() && this.activeRoomCode === roomCode) {
+        const d = snap.data();
+        const rawParticipants = Array.isArray(d.participants) ? d.participants : [];
+        const participants: AuthoritativeParticipantResult[] = rawParticipants.map((p: Record<string, unknown>) => {
+          const rawTeam = Number(p.teamId);
+          const rawFinish = Number(p.finishTimeMs);
+          return {
+            id: String(p.id || ''),
+            name: String(p.name || '러너'),
+            teamId: Number.isInteger(rawTeam) && rawTeam >= 0 ? rawTeam : null,
+            eliminated: Boolean(p.eliminated),
+            roundRank: Math.max(1, Number(p.roundRank) || 1),
+            roundScore: Math.max(0, Number(p.roundScore) || 0),
+            cumulativeScore: Math.max(0, Number(p.cumulativeScore) || 0),
+            finished: Boolean(p.finished),
+            finishTimeMs: Number.isFinite(rawFinish) && rawFinish >= 0 ? rawFinish : null,
+            grabbedCrown: Boolean(p.grabbedCrown),
+          };
+        });
+        const rawTeams = Array.isArray(d.teamStandings) ? d.teamStandings : [];
+        const teamStandings: AuthoritativeTeamStanding[] = rawTeams.map((t: Record<string, unknown>) => ({
+          teamId: Math.max(0, Number(t.teamId) || 0),
+          name: String(t.name || '팀'),
+          hex: String(t.hex || '#f43f5e'),
+          roundScore: Math.max(0, Number(t.roundScore) || 0),
+          cumulativeScore: Math.max(0, Number(t.cumulativeScore) || 0),
+          aliveCount: Math.max(0, Number(t.aliveCount) || 0),
+          eliminated: Boolean(t.eliminated),
+        }));
+        const rawWinnerTeam = Number(d.winnerTeamId);
+        const parsed: AuthoritativeRoundResult = {
+          roomCode: String(d.roomCode || roomCode),
+          roundSeq: Number(d.roundSeq) || 0,
+          roundIndex: Number(d.roundIndex) || 0,
+          totalRounds: Number(d.totalRounds) || 1,
+          stageId: VALID_STAGE_IDS.includes(d.stageId as StageId)
+            ? (d.stageId as StageId)
+            : 'obstacle_sprint',
+          mode: d.mode === 'team_cumulative' ? 'team_cumulative' : 'solo_knockout',
+          isFinalRound: Boolean(d.isFinalRound),
+          winnerName: String(d.winnerName || '우승자'),
+          winnerTeamId: Number.isInteger(rawWinnerTeam) && rawWinnerTeam >= 0 ? rawWinnerTeam : null,
+          participants,
+          teamStandings,
+        };
+        this.callbacks.onAuthoritativeRoundResult(parsed);
+      }
+    } catch (err) {
+      logRoomFirestoreError(err, OperationType.GET, `rooms/${roomCode}/results/${resultId}`);
+    } finally {
+      if (openPodiumAfter && this.activeRoomCode === roomCode) {
+        this.callbacks.onPodiumOpen(openPodiumAfter);
+      }
+    }
   }
 
   private attachRoomListeners(roomCode: string): void {
@@ -225,6 +313,7 @@ export class ClassroomRoomClient {
 
         const roundSeq = Number(d.roundSeq) || 0;
         const currentRoundIdx = Number(d.currentRoundIdx) || 0;
+        const latestResultId = typeof d.latestResultId === 'string' ? d.latestResultId : '';
 
         this.roomMeta = {
           roomCode,
@@ -235,6 +324,7 @@ export class ClassroomRoomClient {
           currentRoundIdx,
           matchSeed: Number(d.matchSeed) || 1,
           roundSeq,
+          latestResultId,
         };
 
         const snapshot = this.buildSnapshot();
@@ -248,11 +338,29 @@ export class ClassroomRoomClient {
         if (status === 'playing' && roundSeq !== prevSeq) {
           this.lastMotionSentAt = 0;
           this.lastSentMotion = null;
+          this.pendingCriticalMotion = null;
+          this.lastAppliedResultId = '';
           if (currentRoundIdx === 0 || prevStatus === 'waiting' || prevStatus === 'podium' || prevStatus === null) {
             this.callbacks.onGameStart(snapshot);
           } else {
             this.callbacks.onRoundAdvance(snapshot);
           }
+          return;
+        }
+
+        if (
+          (status === 'round_result' || status === 'podium') &&
+          latestResultId &&
+          latestResultId !== this.lastAppliedResultId
+        ) {
+          this.lastAppliedResultId = latestResultId;
+          this.callbacks.onState(snapshot);
+          const shouldOpenPodium = status === 'podium' && prevStatus !== 'podium';
+          void this.fetchAndEmitRoundResult(
+            roomCode,
+            latestResultId,
+            shouldOpenPodium ? snapshot : null
+          );
           return;
         }
 
@@ -379,29 +487,30 @@ export class ClassroomRoomClient {
       const roomRef = doc(db, 'rooms', roomCode);
       const memberRef = doc(db, 'rooms', roomCode, 'members', this.clientId);
 
-      // Step 1: Create room doc first (so Master Gate exists() passes for member creation)
-      await setDoc(roomRef, {
+      // Atomic commit: room + host member together (matches existsAfter / getAfter rules)
+      const batch = writeBatch(db);
+      batch.set(roomRef, {
         roomCode,
         hostClientId: this.clientId,
         status: 'waiting',
         mode: settings.mode,
-        roundCount: settings.roundCount,
-        teamCount: settings.teamCount,
-        teamElimination: settings.teamElimination,
+        roundCount: Math.trunc(settings.roundCount),
+        teamCount: Math.trunc(settings.teamCount),
+        teamElimination: Boolean(settings.teamElimination),
         stagePickMode: settings.stagePickMode,
         selectedStages: settings.selectedStages,
         playlist,
         teacherMode: settings.teacherMode,
-        fillWithBots: settings.fillWithBots,
+        fillWithBots: Boolean(settings.fillWithBots),
         currentRoundIdx: 0,
-        matchSeed,
+        matchSeed: Math.trunc(matchSeed),
         roundSeq: 0,
+        latestResultId: '',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
 
-      // Step 2: Create host member doc
-      await setDoc(memberRef, {
+      batch.set(memberRef, {
         clientId: this.clientId,
         roomCode,
         nickname: cleanName,
@@ -431,6 +540,8 @@ export class ClassroomRoomClient {
         updatedAt: serverTimestamp(),
       });
 
+      await batch.commit();
+
       this.activeRoomCode = roomCode;
       this.isHost = true;
       this.roomMeta = {
@@ -442,9 +553,11 @@ export class ClassroomRoomClient {
         currentRoundIdx: 0,
         matchSeed,
         roundSeq: 0,
+        latestResultId: '',
       };
       this.lastStatus = 'waiting';
       this.lastRoundSeq = 0;
+      this.lastAppliedResultId = '';
       this.membersMap.set(this.clientId, {
         clientId: this.clientId,
         nickname: cleanName,
@@ -466,7 +579,7 @@ export class ClassroomRoomClient {
       }
       this.attachRoomListeners(roomCode);
     } catch (err) {
-      console.error('Create room failed:', err);
+      logRoomFirestoreError(err, OperationType.CREATE, 'rooms');
       this.callbacks.onError('방 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.');
     }
   }
@@ -480,9 +593,9 @@ export class ClassroomRoomClient {
     nickname: string,
     appearance: CharacterAppearance
   ): Promise<void> {
-    const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const code = rawCode.trim().replace(/[^0-9]/g, '');
     if (code.length !== 6) {
-      this.callbacks.onError('6자리 방 코드를 정확히 입력해 주세요.');
+      this.callbacks.onError('6자리 숫자 입장 코드를 정확히 입력해 주세요.');
       return;
     }
 
@@ -560,9 +673,11 @@ export class ClassroomRoomClient {
         currentRoundIdx: Number(d.currentRoundIdx) || 0,
         matchSeed: Number(d.matchSeed) || 1,
         roundSeq: Number(d.roundSeq) || 0,
+        latestResultId: typeof d.latestResultId === 'string' ? d.latestResultId : '',
       };
       this.lastStatus = 'waiting';
       this.lastRoundSeq = this.roomMeta.roundSeq;
+      this.lastAppliedResultId = this.roomMeta.latestResultId;
       this.membersMap.set(this.clientId, {
         clientId: this.clientId,
         nickname: cleanName,
@@ -677,40 +792,48 @@ export class ClassroomRoomClient {
       const matchSeed = Math.max(1, Math.floor(Math.random() * 999999));
       const nextSeq = Math.min(9999, (this.roomMeta.roundSeq || 0) + 1);
 
-      const batch = writeBatch(db);
+      const allMembers = Array.from(this.membersMap.values()).filter((m) => !m.kicked);
       let runnerIdx = 0;
-      for (const m of this.membersMap.values()) {
-        if (m.kicked) continue;
+      const memberUpdates = allMembers.map((m) => {
         const isActiveRunner = m.role === 'student' || settings.teacherMode === 'player';
         const teamId =
           isActiveRunner && settings.mode === 'team_cumulative'
             ? runnerIdx % settings.teamCount
             : -1;
         if (isActiveRunner) runnerIdx++;
+        return { clientId: m.clientId, teamId };
+      });
 
-        batch.update(doc(db, 'rooms', code, 'members', m.clientId), {
-          teamId,
-          finished: false,
-          eliminated: false,
-          roundScore: 0,
-          cumulativeScore: 0,
-          finishTimeMs: 0,
-          updatedAt: serverTimestamp(),
-        });
+      // Chunk member updates (<= 15 per batch) to stay under Firestore 20-lookup rule limit
+      for (let i = 0; i < memberUpdates.length; i += 15) {
+        const chunk = memberUpdates.slice(i, i + 15);
+        const batch = writeBatch(db);
+        for (const item of chunk) {
+          batch.update(doc(db, 'rooms', code, 'members', item.clientId), {
+            teamId: item.teamId,
+            finished: false,
+            eliminated: false,
+            roundScore: 0,
+            cumulativeScore: 0,
+            finishTimeMs: 0,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
       }
 
-      batch.update(doc(db, 'rooms', code), {
+      this.lastAppliedResultId = '';
+      await updateDoc(doc(db, 'rooms', code), {
         status: 'playing',
         playlist,
         currentRoundIdx: 0,
         matchSeed,
         roundSeq: nextSeq,
+        latestResultId: '',
         updatedAt: serverTimestamp(),
       });
-
-      await batch.commit();
     } catch (err) {
-      console.error('Start game failed:', err);
+      logRoomFirestoreError(err, OperationType.UPDATE, `rooms/${code}`);
       this.callbacks.onError('게임을 시작하지 못했습니다. 다시 시도해 주세요.');
     }
   }
@@ -730,25 +853,30 @@ export class ClassroomRoomClient {
 
     try {
       const nextSeq = Math.min(9999, (this.roomMeta.roundSeq || 0) + 1);
-      const batch = writeBatch(db);
-      for (const m of this.membersMap.values()) {
-        if (m.kicked) continue;
-        batch.update(doc(db, 'rooms', code, 'members', m.clientId), {
-          finished: false,
-          roundScore: 0,
-          finishTimeMs: 0,
-          updatedAt: serverTimestamp(),
-        });
+      const allMembers = Array.from(this.membersMap.values()).filter((m) => !m.kicked);
+      for (let i = 0; i < allMembers.length; i += 15) {
+        const chunk = allMembers.slice(i, i + 15);
+        const batch = writeBatch(db);
+        for (const m of chunk) {
+          batch.update(doc(db, 'rooms', code, 'members', m.clientId), {
+            finished: false,
+            roundScore: 0,
+            finishTimeMs: 0,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
       }
-      batch.update(doc(db, 'rooms', code), {
+      this.lastAppliedResultId = '';
+      await updateDoc(doc(db, 'rooms', code), {
         status: 'playing',
         currentRoundIdx: nextIdx,
         roundSeq: nextSeq,
+        latestResultId: '',
         updatedAt: serverTimestamp(),
       });
-      await batch.commit();
     } catch (err) {
-      console.error('Next round failed:', err);
+      logRoomFirestoreError(err, OperationType.UPDATE, `rooms/${code}`);
     }
   }
 
@@ -764,9 +892,11 @@ export class ClassroomRoomClient {
 
   public returnWaiting(): void {
     if (!this.activeRoomCode || !this.isHost || !this.roomMeta) return;
+    this.lastAppliedResultId = '';
     void updateDoc(doc(db, 'rooms', this.activeRoomCode), {
       status: 'waiting',
       currentRoundIdx: 0,
+      latestResultId: '',
       updatedAt: serverTimestamp(),
     }).catch((err) => {
       console.error('Return waiting failed:', err);
@@ -774,13 +904,21 @@ export class ClassroomRoomClient {
   }
 
   public sendMotion(motion: Omit<RemoteRunnerMotion, 'clientId'>): void {
-    if (!this.activeRoomCode || this.motionWriteInFlight) return;
+    if (!this.activeRoomCode) return;
     const now = performance.now();
     const prev = this.lastSentMotion;
     const stateChanged =
       !prev ||
       prev.finished !== motion.finished ||
-      prev.eliminated !== motion.eliminated;
+      prev.eliminated !== motion.eliminated ||
+      prev.roundScore !== motion.roundScore;
+
+    if (this.motionWriteInFlight) {
+      if (stateChanged) {
+        this.pendingCriticalMotion = { ...motion };
+      }
+      return;
+    }
 
     if (!stateChanged && now - this.lastMotionSentAt < MOTION_THROTTLE_MS) {
       return;
@@ -788,8 +926,7 @@ export class ClassroomRoomClient {
     if (
       !stateChanged &&
       prev &&
-      Math.hypot(motion.x - prev.x, motion.y - prev.y, motion.z - prev.z) < 0.35 &&
-      motion.roundScore === prev.roundScore
+      Math.hypot(motion.x - prev.x, motion.y - prev.y, motion.z - prev.z) < 0.35
     ) {
       return;
     }
@@ -821,7 +958,82 @@ export class ClassroomRoomClient {
       })
       .finally(() => {
         this.motionWriteInFlight = false;
+        const queued = this.pendingCriticalMotion;
+        if (queued) {
+          this.pendingCriticalMotion = null;
+          this.sendMotion(queued);
+        }
       });
+  }
+
+  public publishRoundResult(summary: RoundSummary): void {
+    void this.publishRoundResultAsync(summary);
+  }
+
+  private async publishRoundResultAsync(summary: RoundSummary): Promise<void> {
+    if (!this.activeRoomCode || !this.isHost || !this.roomMeta) return;
+    const code = this.activeRoomCode;
+    const roundSeq = Math.max(0, Math.min(10000, Math.trunc(this.roomMeta.roundSeq || 0)));
+    const resultId = `r_${roundSeq}_${Math.trunc(summary.roundIndex)}`;
+    this.lastAppliedResultId = resultId;
+
+    const participantsPayload = summary.participants.slice(0, 32).map((p) => ({
+      id: p.id,
+      name: sanitizeDisplayName(p.name).slice(0, 32),
+      teamId: p.teamId !== null && p.teamId >= 0 ? Math.trunc(p.teamId) : -1,
+      eliminated: Boolean(p.eliminated),
+      roundRank: Math.max(1, Math.trunc(p.roundRank || 1)),
+      roundScore: Math.max(0, Math.trunc(p.roundScore || 0)),
+      cumulativeScore: Math.max(0, Math.trunc(p.cumulativeScore || 0)),
+      finished: Boolean(p.finished),
+      finishTimeMs:
+        p.finishTimeMs !== null && p.finishTimeMs >= 0 ? Math.trunc(p.finishTimeMs) : -1,
+      grabbedCrown: Boolean(p.grabbedCrown),
+    }));
+
+    const teamStandingsPayload = summary.teamStandings.slice(0, 4).map((t) => ({
+      teamId: Math.max(0, Math.trunc(t.teamId)),
+      name: sanitizeDisplayName(t.name).slice(0, 32),
+      hex: t.hex,
+      roundScore: Math.max(0, Math.trunc(t.roundScore || 0)),
+      cumulativeScore: Math.max(0, Math.trunc(t.cumulativeScore || 0)),
+      aliveCount: Math.max(0, Math.trunc(t.aliveCount || 0)),
+      eliminated: Boolean(t.eliminated),
+    }));
+
+    try {
+      const batch = writeBatch(db);
+      const resultRef = doc(db, 'rooms', code, 'results', resultId);
+      const roomRef = doc(db, 'rooms', code);
+
+      batch.set(resultRef, {
+        roomCode: code,
+        roundSeq,
+        roundIndex: Math.max(0, Math.min(6, Math.trunc(summary.roundIndex))),
+        totalRounds: Math.trunc(summary.totalRounds),
+        stageId: summary.stageId,
+        mode: summary.mode,
+        isFinalRound: Boolean(summary.isFinalRound),
+        winnerName: sanitizeDisplayName(summary.winnerName || '우승자').slice(0, 32),
+        winnerTeamId:
+          summary.winnerTeamId !== null && summary.winnerTeamId >= 0
+            ? Math.trunc(summary.winnerTeamId)
+            : -1,
+        participants: participantsPayload,
+        teamStandings: teamStandingsPayload,
+        createdAt: serverTimestamp(),
+      });
+
+      batch.update(roomRef, {
+        status: 'round_result',
+        latestResultId: resultId,
+        updatedAt: serverTimestamp(),
+      });
+
+      await batch.commit();
+    } catch (err) {
+      logRoomFirestoreError(err, OperationType.CREATE, `rooms/${code}/results/${resultId}`);
+    }
   }
 
   public notifyRoundFinished(_roundIdx: number): void {

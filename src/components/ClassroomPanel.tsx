@@ -9,6 +9,8 @@ import {
   Gamepad2,
   GraduationCap,
   Link2,
+  LogIn,
+  LogOut,
   Play,
   Shirt,
   UserMinus,
@@ -31,6 +33,11 @@ interface ClassroomPanelProps {
   connected: boolean;
   roomError: string | null;
   defaultNickname: string;
+  user: { displayName?: string | null; email?: string | null } | null;
+  authReady: boolean;
+  authLoading: boolean;
+  onSignIn: () => void;
+  onSignOut: () => void;
   teacherDraftSettings: RoomMatchSettings;
   onChangeTeacherDraft: (next: RoomMatchSettings) => void;
   onCreateRoom: (nickname: string, settings: RoomMatchSettings) => void;
@@ -53,6 +60,11 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
   connected,
   roomError,
   defaultNickname,
+  user,
+  authReady,
+  authLoading,
+  onSignIn,
+  onSignOut,
   teacherDraftSettings,
   onChangeTeacherDraft,
   onCreateRoom,
@@ -68,20 +80,20 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
 }) => {
   const [collapsed, setCollapsed] = useState(false);
   const [nicknameInput, setNicknameInput] = useState(defaultNickname);
-  const [roomCodeInput, setRoomCodeInput] = useState(initialRoomCode);
+  const [roomCodeInput, setRoomCodeInput] = useState(
+    initialRoomCode.replace(/[^0-9]/g, '').slice(0, 6)
+  );
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [nicknameSaved, setNicknameSaved] = useState(false);
 
   useEffect(() => {
-    if (!room) {
-      setNicknameInput(defaultNickname);
-    }
-  }, [defaultNickname, room]);
+    setNicknameInput(defaultNickname);
+  }, [defaultNickname]);
 
   useEffect(() => {
     if (initialRoomCode && !room) {
-      setRoomCodeInput(initialRoomCode);
+      setRoomCodeInput(initialRoomCode.replace(/[^0-9]/g, '').slice(0, 6));
     }
   }, [initialRoomCode, room]);
 
@@ -285,10 +297,10 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
               {/* Top Header: Room Code + Student Link + Post-Create Spectator/Player Toggle + Start CTA */}
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3.5">
                 <div className="flex flex-wrap items-center gap-3">
-                  {/* Random Room Code + Copy Code / Student Link */}
+                  {/* Random 6-Digit Numeric Room Code + Copy Code / Student Link */}
                   <div className="rounded-xl border border-amber-400/40 bg-slate-950 px-4 py-2">
                     <span className="block text-[10px] font-bold text-slate-400">
-                      학생 입장 방 코드 · /?role=student
+                      학생 입장 숫자 코드 (6자리) · /?role=student
                     </span>
                     <div className="mt-0.5 flex flex-wrap items-center gap-2">
                       <span className="font-mono-num text-2xl font-black tracking-[0.22em] text-amber-400">
@@ -484,15 +496,66 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
           {/* CASE 3: STUDENT PORTAL BEFORE JOINING (JOIN ONLY — NO ROOM CREATION) */}
           {!isTeacher && !room && (
             <div className="flex flex-col gap-4">
+              {/* Student Google Account Sign-In Strip */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-white/10 bg-slate-950/90 px-3.5 py-2.5">
+                {user ? (
+                  <>
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-emerald-500/20 text-[11px] font-black text-emerald-300">
+                        G
+                      </span>
+                      <span className="font-bold text-white">
+                        {user.displayName || user.email || 'Google 계정'}
+                      </span>
+                      <span className="text-[11px] text-emerald-300">
+                        로그인됨 · 전적·캐릭터 자동 저장
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundEngine.playClick();
+                        onSignOut();
+                      }}
+                      className="flex items-center gap-1 rounded-lg border border-white/15 px-2.5 py-1 text-[11px] font-bold text-slate-300 transition-colors hover:border-rose-400/50 hover:text-rose-300 whitespace-nowrap"
+                    >
+                      <LogOut className="h-3 w-3" />
+                      로그아웃
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2 text-xs text-slate-300">
+                      <span className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-white text-[11px] font-black text-slate-900">
+                        G
+                      </span>
+                      <span>
+                        Google 계정으로 로그인하면 내 이름·캐릭터·순위 전적이 저장됩니다.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!authReady || authLoading}
+                      onClick={() => {
+                        soundEngine.playClick();
+                        onSignIn();
+                      }}
+                      className="flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-extrabold text-slate-900 shadow-sm transition-colors hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <LogIn className="h-3.5 w-3.5" />
+                      {authLoading ? '로그인 중...' : 'Google 계정으로 로그인'}
+                    </button>
+                  </>
+                )}
+              </div>
+
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (!roomCodeInput.trim()) return;
+                  const cleanCode = roomCodeInput.trim().replace(/[^0-9]/g, '');
+                  if (cleanCode.length !== 6) return;
                   soundEngine.playClick();
-                  onJoinRoom(
-                    roomCodeInput.trim().toUpperCase(),
-                    nicknameInput.trim() || '학생'
-                  );
+                  onJoinRoom(cleanCode, nicknameInput.trim() || '학생');
                 }}
                 className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between"
               >
@@ -505,7 +568,7 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
                     게임방 입장하기
                   </h2>
                   <p className="mt-0.5 text-xs text-slate-300">
-                    선생님이 만든 방의 6자리 코드와 사용할 닉네임을 입력해 대기실에 입장하세요.
+                    선생님이 만든 방의 6자리 숫자 코드와 사용할 닉네임을 입력해 대기실에 입장하세요.
                   </p>
                 </div>
 
@@ -524,23 +587,25 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
                   </label>
 
                   <label className="flex flex-col gap-1">
-                    <span className="text-[11px] font-bold text-slate-400">방 코드 (6자리)</span>
+                    <span className="text-[11px] font-bold text-slate-400">입장 코드 (숫자 6자리)</span>
                     <input
                       type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
                       required
                       maxLength={6}
                       value={roomCodeInput}
                       onChange={(e) =>
-                        setRoomCodeInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))
+                        setRoomCodeInput(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))
                       }
-                      placeholder="예: A7K9P2"
-                      className="font-mono-num w-36 rounded-xl border border-white/15 bg-slate-950 px-3 py-2.5 text-center text-sm font-black tracking-[0.2em] text-amber-400 uppercase outline-none focus:border-amber-400"
+                      placeholder="예: 482915"
+                      className="font-mono-num w-36 rounded-xl border border-white/15 bg-slate-950 px-3 py-2.5 text-center text-sm font-black tracking-[0.2em] text-amber-400 outline-none focus:border-amber-400"
                     />
                   </label>
 
                   <button
                     type="submit"
-                    disabled={!connected || roomCodeInput.trim().length < 4}
+                    disabled={!connected || roomCodeInput.replace(/[^0-9]/g, '').length !== 6}
                     className="flex h-[42px] items-center gap-2 rounded-xl bg-sky-500 px-6 font-display text-sm font-black text-slate-950 shadow-lg transition-colors hover:bg-sky-400 disabled:opacity-50 whitespace-nowrap"
                   >
                     <DoorOpen className="h-4 w-4" />
@@ -598,7 +663,21 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {!user && (
+                    <button
+                      type="button"
+                      disabled={!authReady || authLoading}
+                      onClick={() => {
+                        soundEngine.playClick();
+                        onSignIn();
+                      }}
+                      className="flex items-center gap-1.5 rounded-xl bg-white px-3 py-2 text-xs font-extrabold text-slate-900 transition-colors hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <LogIn className="h-3.5 w-3.5" />
+                      {authLoading ? '로그인 중...' : 'Google 로그인'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {

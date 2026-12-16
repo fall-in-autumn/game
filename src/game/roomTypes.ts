@@ -23,6 +23,43 @@ export interface RoomMatchSettings extends MatchConfig {
   fillWithBots: boolean;
 }
 
+export interface AuthoritativeParticipantResult {
+  id: string;
+  name: string;
+  teamId: number | null;
+  eliminated: boolean;
+  roundRank: number;
+  roundScore: number;
+  cumulativeScore: number;
+  finished: boolean;
+  finishTimeMs: number | null;
+  grabbedCrown: boolean;
+}
+
+export interface AuthoritativeTeamStanding {
+  teamId: number;
+  name: string;
+  hex: string;
+  roundScore: number;
+  cumulativeScore: number;
+  aliveCount: number;
+  eliminated: boolean;
+}
+
+export interface AuthoritativeRoundResult {
+  roomCode: string;
+  roundSeq: number;
+  roundIndex: number;
+  totalRounds: number;
+  stageId: StageId;
+  mode: 'solo_knockout' | 'team_cumulative';
+  isFinalRound: boolean;
+  winnerName: string;
+  winnerTeamId: number | null;
+  participants: AuthoritativeParticipantResult[];
+  teamStandings: AuthoritativeTeamStanding[];
+}
+
 export interface RoomSnapshot {
   roomCode: string;
   hostClientId: string;
@@ -31,6 +68,7 @@ export interface RoomSnapshot {
   playlist: StageId[];
   currentRoundIdx: number;
   matchSeed: number;
+  latestResultId?: string;
   members: RoomMember[];
 }
 

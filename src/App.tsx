@@ -61,7 +61,7 @@ function parsePortalRoute(): PortalRoute {
     hashQueryIdx >= 0 ? new URLSearchParams(hash.slice(hashQueryIdx + 1)) : null;
 
   const rawCode = params.get('code') || hashParams?.get('code') || '';
-  const queryCode = rawCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  const queryCode = rawCode.replace(/[^0-9]/g, '').slice(0, 6);
   const roleParam = (params.get('role') || hashParams?.get('role') || '').toLowerCase();
   const hashPath = (hashQueryIdx >= 0 ? hash.slice(0, hashQueryIdx) : hash).toLowerCase();
 
@@ -72,9 +72,9 @@ function parsePortalRoute(): PortalRoute {
   ) {
     return { portal: 'student', initialCode: queryCode };
   }
-  const joinMatch = pathname.match(/^\/join\/([a-z0-9]{4,8})/i);
+  const joinMatch = pathname.match(/^\/join\/([0-9]{6})/i);
   if (joinMatch) {
-    return { portal: 'student', initialCode: joinMatch[1].toUpperCase().slice(0, 6) };
+    return { portal: 'student', initialCode: joinMatch[1].slice(0, 6) };
   }
   if (pathname === '/join' || hashPath.startsWith('#/join')) {
     return { portal: 'student', initialCode: queryCode };
@@ -207,6 +207,13 @@ export default function App() {
   const isRoomHost = Boolean(room && myClientId && room.hostClientId === myClientId);
   const portal = routeState.portal;
 
+  // Sync joined waiting-room members & nicknames onto the 3D lobby showcase stage
+  useEffect(() => {
+    if (phase === 'lobby') {
+      engineRef.current?.syncLobbyMembers(room?.members ?? [], myClientId);
+    }
+  }, [room, myClientId, phase]);
+
   // Firebase Auth subscription
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
@@ -216,16 +223,17 @@ export default function App() {
         try {
           const loaded = await loadOrCreateUserProfile(nextUser, guestRef.current.appearance);
           setProfile(loaded);
-          engineRef.current?.updatePlayerProfile(
-            {
-              bodyColor: loaded.bodyColor,
-              pattern: loaded.pattern,
-              patternColor: loaded.patternColor,
-              visorStyle: loaded.visorStyle,
-              hatType: loaded.hatType,
-            },
-            loaded.displayName
-          );
+          const loadedAppearance: CharacterAppearance = {
+            bodyColor: loaded.bodyColor,
+            pattern: loaded.pattern,
+            patternColor: loaded.patternColor,
+            visorStyle: loaded.visorStyle,
+            hatType: loaded.hatType,
+          };
+          engineRef.current?.updatePlayerProfile(loadedAppearance, loaded.displayName);
+          if (roomRef.current) {
+            roomClientRef.current?.updateProfile(loaded.displayName, loadedAppearance);
+          }
         } catch (err) {
           console.error('Failed to load user profile:', err);
           setAuthError('프로필 동기화에 실패했습니다. 다시 시도해 주세요.');
@@ -274,6 +282,26 @@ export default function App() {
         setRoundSummary(null);
         engineRef.current?.syncRoundFromRoom(nextRoom.currentRoundIdx);
       },
+      onAuthoritativeRoundResult: (result) => {
+        const synced = engineRef.current?.applyAuthoritativeRoundResult(
+          result,
+          myClientIdRef.current || ''
+        );
+        if (synced) {
+          if (synced.playerQualified) {
+            matchRoundsQualifiedRef.current += 1;
+          }
+          if (
+            synced.bestRaceMsInRound &&
+            synced.bestRaceMsInRound > 0 &&
+            (matchBestRaceMsRef.current === null ||
+              synced.bestRaceMsInRound < matchBestRaceMsRef.current)
+          ) {
+            matchBestRaceMsRef.current = synced.bestRaceMsInRound;
+          }
+          setRoundSummary(synced);
+        }
+      },
       onPodiumOpen: (nextRoom) => {
         roomRef.current = nextRoom;
         setRoom(nextRoom);
@@ -289,6 +317,7 @@ export default function App() {
         setMyClientId(null);
         setRoundSummary(null);
         setRoomError(reason);
+        engineRef.current?.syncLobbyMembers([], null);
         engineRef.current?.enterLobby();
       },
       onError: (message) => {
@@ -346,7 +375,7 @@ export default function App() {
             myClientIdRef.current &&
             roomRef.current.hostClientId === myClientIdRef.current
           ) {
-            roomClientRef.current?.notifyRoundFinished(summary.roundIndex);
+            roomClientRef.current?.publishRoundResult(summary);
           }
         },
         onMatchComplete: async (summary) => {
@@ -711,7 +740,7 @@ export default function App() {
                 type="button"
                 disabled={authLoading}
                 onClick={handleSignIn}
-                className="rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-bold text-white border border-white/15 transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0"
+                className="rounded-xl bg-white px-4 py-2 text-xs font-extrabold text-slate-900 shadow-md transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0"
               >
                 {authLoading ? '로그인 중...' : 'Google 로그인'}
               </button>
@@ -771,6 +800,11 @@ export default function App() {
               ? profile?.displayName || '선생님'
               : currentDisplayName
           }
+          user={user}
+          authReady={authReady}
+          authLoading={authLoading}
+          onSignIn={handleSignIn}
+          onSignOut={handleSignOut}
           teacherDraftSettings={teacherDraftSettings}
           onChangeTeacherDraft={setTeacherDraftSettings}
           onCreateRoom={handleCreateRoom}

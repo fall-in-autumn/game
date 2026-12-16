@@ -1,8 +1,18 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { soundEngine } from './audio';
-import { animateCharacterRig, buildCharacterRig, CharacterRig } from './characters';
-import { RemoteRunnerMotion, RoomSnapshot } from './roomTypes';
+import {
+  animateCharacterRig,
+  buildCharacterRig,
+  CharacterRig,
+  disposeCharacterRig,
+} from './characters';
+import {
+  AuthoritativeRoundResult,
+  RemoteRunnerMotion,
+  RoomMember,
+  RoomSnapshot,
+} from './roomTypes';
 import { buildShowcaseStage, buildStage, StageBuildResult } from './stages';
 import {
   BOT_NAMES,
@@ -85,6 +95,17 @@ function detectSoftwareGl(): boolean {
   }
 }
 
+function createSeededRng(seed: number): () => number {
+  let a = (seed >>> 0) || 1;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 function randomBotAppearance(seed: number): CharacterAppearance {
   const patterns: PatternType[] = ['solid', 'twotone', 'stripe', 'star'];
   const visors: VisorStyle[] = ['classic', 'happy', 'cool', 'wink'];
@@ -136,9 +157,18 @@ export class TumbleGameEngine {
 
   // Classroom multiplayer & spectator state
   private isClassroomRoom = false;
+  private isRoomHost = false;
+  private myClientId = '';
+  private matchSeed = 1;
   private isSpectator = false;
   private spectateTargetId = 'overview';
   private motionEmitTimer = 0;
+  private waitingForHostResult = false;
+  private hostResultWaitElapsed = 0;
+  private hostFinishGraceTimer = 0;
+  private lobbyMembersCache: RoomMember[] = [];
+  private lobbyMyClientId: string | null = null;
+  private rng: () => number = Math.random;
 
   private playerAppearance: CharacterAppearance;
   private playerDisplayName = '플레이어';
@@ -345,8 +375,36 @@ export class TumbleGameEngine {
     this.playerAppearance = { ...appearance };
     this.playerDisplayName = displayName || '플레이어';
     if (this.phase === 'lobby') {
-      this.rebuildLobbyHero();
+      if (this.lobbyMembersCache.length > 0) {
+        this.rebuildLobbyFromMembers();
+      } else {
+        this.rebuildLobbyHero();
+      }
     }
+  }
+
+  public syncLobbyMembers(members: RoomMember[], myClientId: string | null): void {
+    this.lobbyMembersCache = members.map((m) => ({
+      ...m,
+      appearance: { ...m.appearance },
+    }));
+    this.lobbyMyClientId = myClientId;
+    if (this.phase === 'lobby') {
+      this.rebuildLobbyFromMembers();
+    }
+  }
+
+  private clearLobbyRigs(): void {
+    if (this.lobbyHeroRig) {
+      this.runnersGroup.remove(this.lobbyHeroRig.root);
+      disposeCharacterRig(this.lobbyHeroRig);
+      this.lobbyHeroRig = null;
+    }
+    for (const b of this.lobbyBuddyRigs) {
+      this.runnersGroup.remove(b.rig.root);
+      disposeCharacterRig(b.rig);
+    }
+    this.lobbyBuddyRigs = [];
   }
 
   private clearActiveWorld(): void {
@@ -360,6 +418,10 @@ export class TumbleGameEngine {
       this.showcaseStage.dispose();
       this.showcaseStage = null;
     }
+    for (const r of this.runners) {
+      disposeCharacterRig(r.rig);
+    }
+    this.clearLobbyRigs();
     while (this.runnersGroup.children.length > 0) {
       this.runnersGroup.remove(this.runnersGroup.children[0]);
     }
@@ -368,14 +430,16 @@ export class TumbleGameEngine {
     }
     this.confetti = [];
     this.runners = [];
-    this.lobbyHeroRig = null;
-    this.lobbyBuddyRigs = [];
   }
 
   public enterLobby(): void {
     this.clearActiveWorld();
     this.isClassroomRoom = false;
+    this.isRoomHost = false;
     this.isSpectator = false;
+    this.waitingForHostResult = false;
+    this.hostResultWaitElapsed = 0;
+    this.hostFinishGraceTimer = 0;
     this.spectateTargetId = 'overview';
     this.phase = 'lobby';
     this.callbacks.onPhaseChange('lobby');
@@ -385,9 +449,22 @@ export class TumbleGameEngine {
     this.showcaseStage = buildShowcaseStage(this.maxAnisotropy);
     this.scene.add(this.showcaseStage.group);
 
+    if (this.lobbyMembersCache.length > 0) {
+      this.rebuildLobbyFromMembers();
+    } else {
+      this.rebuildDefaultLobby();
+    }
+
+    this.camera.position.set(0, 3.6, 8.8);
+    this.camera.lookAt(0, 1.3, -1);
+    this.emitHud();
+  }
+
+  private rebuildDefaultLobby(): void {
+    this.clearLobbyRigs();
     this.rebuildLobbyHero();
 
-    // Add 5 friendly AI buddies bouncing in the lobby background
+    // Add 5 friendly AI buddies bouncing in the lobby background with floating nicknames
     const buddySpots: [number, number][] = [
       [-4.6, -2.5],
       [4.6, -2.5],
@@ -399,6 +476,7 @@ export class TumbleGameEngine {
       const rig = buildCharacterRig(randomBotAppearance(i + 2), {
         maxAnisotropy: this.maxAnisotropy,
         castShadow: !this.isSoftwareGl,
+        displayName: BOT_NAMES[i] || `러너 ${i + 1}`,
       });
       const py = i === 4 ? 1.5 : i === 2 ? 0.95 : i === 3 ? 0.6 : 0;
       rig.root.position.set(bx, py, bz);
@@ -406,20 +484,80 @@ export class TumbleGameEngine {
       this.runnersGroup.add(rig.root);
       this.lobbyBuddyRigs.push({ rig, baseX: bx, baseZ: bz, phase: i * 1.1 });
     });
+  }
 
-    this.camera.position.set(0, 3.6, 8.8);
-    this.camera.lookAt(0, 1.3, -1);
-    this.emitHud();
+  private rebuildLobbyFromMembers(): void {
+    if (this.lobbyMembersCache.length === 0) {
+      this.rebuildDefaultLobby();
+      return;
+    }
+    this.clearLobbyRigs();
+
+    const selfMember = this.lobbyMembersCache.find((m) => m.clientId === this.lobbyMyClientId);
+    const others = this.lobbyMembersCache
+      .filter((m) => m.clientId !== this.lobbyMyClientId)
+      .slice(0, 15);
+
+    if (selfMember) {
+      this.lobbyHeroRig = buildCharacterRig(selfMember.appearance, {
+        isPlayer: true,
+        maxAnisotropy: this.maxAnisotropy,
+        castShadow: !this.isSoftwareGl,
+        displayName: selfMember.nickname,
+        roleLabel: selfMember.role === 'teacher' ? '교사' : undefined,
+      });
+      this.lobbyHeroRig.root.position.set(0, 0, 1.5);
+      this.lobbyHeroRig.root.scale.setScalar(1.16);
+      this.runnersGroup.add(this.lobbyHeroRig.root);
+    } else {
+      this.rebuildLobbyHero();
+    }
+
+    // Arrange joined classmates & teacher neatly across the showcase stage
+    const showcaseSpots: [number, number, number][] = [
+      [-2.8, 0.95, -3.5],
+      [2.8, 0.6, -3.5],
+      [0, 1.5, -3.5],
+      [-4.6, 0, -2.0],
+      [4.6, 0, -2.0],
+      [-2.7, 0, -0.5],
+      [2.7, 0, -0.5],
+      [-5.6, 0, 0.2],
+      [5.6, 0, 0.2],
+      [-4.1, 0, 1.5],
+      [4.1, 0, 1.5],
+      [-6.5, 0, -1.2],
+      [6.5, 0, -1.2],
+      [-1.5, 0, -1.6],
+      [1.5, 0, -1.6],
+    ];
+
+    others.forEach((m, idx) => {
+      const [bx, py, bz] = showcaseSpots[idx % showcaseSpots.length];
+      const rig = buildCharacterRig(m.appearance, {
+        isPlayer: false,
+        maxAnisotropy: this.maxAnisotropy,
+        castShadow: !this.isSoftwareGl,
+        displayName: m.nickname,
+        roleLabel: m.role === 'teacher' ? '교사' : undefined,
+      });
+      rig.root.position.set(bx, py, bz);
+      rig.root.rotation.y = Math.atan2(-bx, 7 - bz) * 0.45;
+      this.runnersGroup.add(rig.root);
+      this.lobbyBuddyRigs.push({ rig, baseX: bx, baseZ: bz, phase: idx * 0.95 });
+    });
   }
 
   private rebuildLobbyHero(): void {
     if (this.lobbyHeroRig) {
       this.runnersGroup.remove(this.lobbyHeroRig.root);
+      disposeCharacterRig(this.lobbyHeroRig);
     }
     this.lobbyHeroRig = buildCharacterRig(this.playerAppearance, {
-      isPlayer: false,
+      isPlayer: true,
       maxAnisotropy: this.maxAnisotropy,
       castShadow: !this.isSoftwareGl,
+      displayName: this.playerDisplayName,
     });
     this.lobbyHeroRig.root.position.set(0, 0, 1.4);
     this.lobbyHeroRig.root.scale.setScalar(1.22);
@@ -470,6 +608,9 @@ export class TumbleGameEngine {
   public startRoomTournament(room: RoomSnapshot, myClientId: string): void {
     soundEngine.unlock();
     this.isClassroomRoom = true;
+    this.isRoomHost = room.hostClientId === myClientId;
+    this.myClientId = myClientId;
+    this.matchSeed = room.matchSeed || 1;
     const myMember = room.members.find((m) => m.clientId === myClientId);
     this.isSpectator = Boolean(
       myMember && myMember.role === 'teacher' && room.settings.teacherMode === 'spectator'
@@ -589,6 +730,15 @@ export class TumbleGameEngine {
         runner.state.finishTimeMs = m.finishTimeMs ?? Math.round(this.roundElapsed * 1000);
         this.qualifiedCount += 1;
         runner.state.roundRank = this.qualifiedCount;
+        // If remote player grabbed the golden crown in Solo Final, host ends round immediately
+        if (this.activeStage?.crownGoal && this.isRoomHost && this.phase === 'playing') {
+          runner.state.grabbedCrown = true;
+          runner.state.roundScore = Math.max(runner.state.roundScore, m.roundScore, 150);
+          this.statusBanner = `${runner.state.name}님이 크라운을 차지했습니다!`;
+          this.statusBannerTimer = 3.0;
+          this.finishRound();
+          return;
+        }
       }
       if (m.eliminated && !runner.state.eliminated) {
         runner.state.eliminated = true;
@@ -598,6 +748,149 @@ export class TumbleGameEngine {
         runner.state.roundScore = m.roundScore;
       }
     }
+  }
+
+  private flushLocalMotion(): void {
+    if (!this.isClassroomRoom || this.isSpectator) return;
+    const player = this.runners.find((r) => r.state.isPlayer);
+    if (!player) return;
+    this.motionEmitTimer = 0;
+    this.callbacks.onLocalMotion?.({
+      x: player.pos.x,
+      y: player.pos.y,
+      z: player.pos.z,
+      yaw: player.yaw,
+      vx: player.vel.x,
+      vz: player.vel.z,
+      grounded: player.grounded,
+      diving: player.diveTimer > 0,
+      tumbling: player.tumbleTimer > 0,
+      finished: player.state.finished,
+      eliminated: player.state.eliminated,
+      roundScore: player.state.roundScore,
+      finishTimeMs: player.state.finishTimeMs,
+    });
+  }
+
+  public applyAuthoritativeRoundResult(
+    result: AuthoritativeRoundResult,
+    myClientId: string
+  ): RoundSummary | null {
+    if (!this.config) return null;
+    this.waitingForHostResult = false;
+    this.hostResultWaitElapsed = 0;
+    this.hostFinishGraceTimer = 0;
+    this.currentRoundIdx = result.roundIndex;
+
+    // Overwrite local participant rankings, eliminations, and scores identically from host result
+    const byId = new Map(this.participants.map((p) => [p.id, p]));
+    const syncedParticipants: ParticipantState[] = [];
+
+    for (const authP of result.participants) {
+      const existing = byId.get(authP.id);
+      if (existing) {
+        existing.name = authP.name;
+        existing.teamId = authP.teamId;
+        existing.eliminated = authP.eliminated;
+        existing.roundRank = authP.roundRank;
+        existing.roundScore = authP.roundScore;
+        existing.cumulativeScore = authP.cumulativeScore;
+        existing.finished = authP.finished;
+        existing.finishTimeMs = authP.finishTimeMs;
+        existing.grabbedCrown = authP.grabbedCrown;
+        syncedParticipants.push(existing);
+      } else {
+        const isLocal = !this.isSpectator && authP.id === (myClientId || this.myClientId);
+        syncedParticipants.push({
+          id: authP.id,
+          name: authP.name,
+          isPlayer: isLocal,
+          isRemote: !isLocal && !authP.id.startsWith('bot_'),
+          teamId: authP.teamId,
+          appearance: randomBotAppearance(syncedParticipants.length + 1),
+          eliminated: authP.eliminated,
+          cumulativeScore: authP.cumulativeScore,
+          roundScore: authP.roundScore,
+          finished: authP.finished,
+          finishTimeMs: authP.finishTimeMs,
+          survivedSec: 0,
+          ringsCollected: 0,
+          grabbedCrown: authP.grabbedCrown,
+          roundRank: authP.roundRank,
+        });
+      }
+    }
+
+    if (syncedParticipants.length > 0) {
+      this.participants = syncedParticipants;
+    }
+
+    // Sync eliminated teams identically
+    this.eliminatedTeams.clear();
+    for (const ts of result.teamStandings) {
+      if (ts.eliminated) {
+        this.eliminatedTeams.add(ts.teamId);
+      }
+    }
+
+    this.phase = 'round_result';
+    this.callbacks.onPhaseChange('round_result');
+
+    const localId = myClientId || this.myClientId;
+    const playerState = this.isSpectator
+      ? undefined
+      : this.participants.find((p) => p.isPlayer || (localId && p.id === localId));
+
+    let playerWonCrown = false;
+    if (result.mode === 'team_cumulative') {
+      playerWonCrown = Boolean(
+        playerState &&
+          result.isFinalRound &&
+          result.winnerTeamId !== null &&
+          playerState.teamId === result.winnerTeamId
+      );
+    } else {
+      playerWonCrown = Boolean(
+        playerState &&
+          result.isFinalRound &&
+          !playerState.eliminated &&
+          playerState.roundRank === 1
+      );
+    }
+
+    if (playerWonCrown) {
+      soundEngine.playVictory();
+    } else if (playerState?.eliminated) {
+      soundEngine.playEliminate();
+    } else {
+      soundEngine.playQualify();
+    }
+
+    const summary: RoundSummary = {
+      roundIndex: result.roundIndex,
+      totalRounds: result.totalRounds,
+      stageId: result.stageId,
+      mode: result.mode,
+      playerQualified: playerState ? !playerState.eliminated : true,
+      playerEliminated: playerState ? playerState.eliminated : false,
+      playerRank: playerState ? playerState.roundRank : 0,
+      playerRoundScore: playerState ? playerState.roundScore : 0,
+      playerCumulativeScore: playerState ? playerState.cumulativeScore : 0,
+      bestRaceMsInRound: playerState?.finishTimeMs ?? this.roundBestRaceMs,
+      isFinalRound: result.isFinalRound,
+      matchEndedEarly: false,
+      participants: this.participants.map((p) => ({ ...p })),
+      teamStandings: result.teamStandings.map((t) => ({ ...t })),
+      winnerName: result.winnerName,
+      winnerTeamId: result.winnerTeamId,
+      playerWonCrown,
+    };
+
+    this.emitHud();
+    if (!this.isSpectator && result.isFinalRound) {
+      this.callbacks.onMatchComplete(summary);
+    }
+    return summary;
   }
 
   public startNextRound(): void {
@@ -655,12 +948,16 @@ export class TumbleGameEngine {
     this.qualifiedCount = 0;
     this.roundTimeLeft = stageMeta.durationSec;
     this.roundElapsed = 0;
+    this.waitingForHostResult = false;
+    this.hostResultWaitElapsed = 0;
+    this.hostFinishGraceTimer = 0;
+    this.rng = createSeededRng(this.matchSeed * 31 + roundIdx * 97 + 13);
     this.roundBestRaceMs = null;
     this.statusBanner = `라운드 ${roundIdx + 1}/${this.playlist.length} · ${stageMeta.name}`;
     this.statusBannerTimer = 2.6;
     this.camYaw = 0;
 
-    // Spawn 3D runners
+    // Spawn 3D runners with floating nicknames
     activeParticipants.forEach((p, idx) => {
       const spawn = this.activeStage!.spawnPoints[idx % this.activeStage!.spawnPoints.length];
       const rig = buildCharacterRig(p.appearance, {
@@ -668,6 +965,7 @@ export class TumbleGameEngine {
         teamId: p.teamId,
         maxAnisotropy: this.maxAnisotropy,
         castShadow: !this.isSoftwareGl,
+        displayName: p.name,
       });
       rig.root.position.copy(spawn);
       // Face -Z on race courses, face center on circular arenas
@@ -691,9 +989,9 @@ export class TumbleGameEngine {
         diveCooldown: 0,
         tumbleTimer: 0,
         checkpointIdx: 0,
-        aiSkill: 0.72 + Math.random() * 0.38,
-        aiLaneOffset: (Math.random() - 0.5) * 11,
-        aiDecisionTimer: Math.random() * 0.5,
+        aiSkill: 0.72 + this.rng() * 0.38,
+        aiLaneOffset: (this.rng() - 0.5) * 11,
+        aiDecisionTimer: this.rng() * 0.5,
         aiTargetX: spawn.x,
         aiTargetZ: spawn.z - 20,
         aiJumpCooldown: 0,
@@ -720,9 +1018,13 @@ export class TumbleGameEngine {
     this.showcaseStage = buildShowcaseStage(this.maxAnisotropy);
     this.scene.add(this.showcaseStage.group);
 
-    // Top 3 participants sorted by winner status & cumulative score
+    // Top 3 participants sorted identically from authoritative final standings
     const sorted = [...this.participants].sort((a, b) => {
       if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
+      if (this.config?.mode === 'solo_knockout') {
+        if (a.roundRank !== b.roundRank) return a.roundRank - b.roundRank;
+        return b.cumulativeScore - a.cumulativeScore;
+      }
       if (b.cumulativeScore !== a.cumulativeScore) return b.cumulativeScore - a.cumulativeScore;
       return a.roundRank - b.roundRank;
     });
@@ -740,6 +1042,8 @@ export class TumbleGameEngine {
           teamId: p.teamId,
           maxAnisotropy: this.maxAnisotropy,
           castShadow: !this.isSoftwareGl,
+          displayName: p.name,
+          roleLabel: `${idx + 1}위`,
         }
       );
       const [px, py, pz] = spots[idx];
@@ -1263,6 +1567,7 @@ export class TumbleGameEngine {
             soundEngine.playEliminate();
             this.statusBanner = '탈락! 슬라임에 빠졌습니다';
             this.statusBannerTimer = 2.5;
+            this.flushLocalMotion();
           }
         } else {
           // Respawn at last checkpoint in Race or Crown Blitz
@@ -1357,7 +1662,7 @@ export class TumbleGameEngine {
     }
 
     this.updateChaseCamera(dt);
-    this.checkRoundEndConditions();
+    this.checkRoundEndConditions(dt);
   }
 
   private resolveGroundCollisions(
@@ -1567,6 +1872,7 @@ export class TumbleGameEngine {
         soundEngine.playQualify();
         this.statusBanner = `통과! ${this.qualifiedCount}위로 결승선 도착 (+${pts}점)`;
         this.statusBannerTimer = 3.0;
+        this.flushLocalMotion();
       }
     }
 
@@ -1585,6 +1891,7 @@ export class TumbleGameEngine {
           soundEngine.playRingCollect();
           this.statusBanner = ring.id === 999 ? '메가 크라운 링 획득! (+50점)' : `링 획득! (+${ring.value}점)`;
           this.statusBannerTimer = 1.2;
+          this.flushLocalMotion();
         }
       }
     }
@@ -1597,19 +1904,27 @@ export class TumbleGameEngine {
       if (dx * dx + dy * dy + dz * dz <= stage.crownGoal.radius * stage.crownGoal.radius) {
         runner.state.grabbedCrown = true;
         runner.state.finished = true;
+        runner.state.finishTimeMs = Math.round(this.roundElapsed * 1000);
         runner.state.roundScore += 150;
         runner.state.roundRank = 1;
         this.qualifiedCount += 1;
         if (runner.state.isPlayer) {
           soundEngine.playVictory();
-          this.statusBanner = '황금 크라운 획득!';
+          this.statusBanner = this.isClassroomRoom && !this.isRoomHost
+            ? '황금 크라운 획득! 결과 집계 중...'
+            : '황금 크라운 획득!';
           this.statusBannerTimer = 3.0;
+          this.flushLocalMotion();
         } else {
           soundEngine.playEliminate();
           this.statusBanner = `${runner.state.name}님이 크라운을 차지했습니다!`;
           this.statusBannerTimer = 3.0;
         }
-        this.finishRound();
+        if (!this.isClassroomRoom || this.isRoomHost) {
+          this.finishRound();
+        } else {
+          this.waitingForHostResult = true;
+        }
       }
     }
   }
@@ -1625,9 +1940,9 @@ export class TumbleGameEngine {
 
     if (category === 'race' && stage.finishZ !== null) {
       if (bot.aiDecisionTimer <= 0) {
-        bot.aiDecisionTimer = 0.45 + Math.random() * 0.45;
+        bot.aiDecisionTimer = 0.45 + this.rng() * 0.45;
         bot.aiLaneOffset = THREE.MathUtils.clamp(
-          bot.aiLaneOffset + (Math.random() - 0.5) * 4.5,
+          bot.aiLaneOffset + (this.rng() - 0.5) * 4.5,
           -7.2,
           7.2
         );
@@ -1641,7 +1956,7 @@ export class TumbleGameEngine {
       } else if (stage.stageId === 'whirly_seesaw' && bot.pos.z < -10 && bot.pos.z > -48) {
         // Aim at nearest seesaw ahead
         const nextSS = stage.seesaws.find((s) => s.z < bot.pos.z + 2);
-        if (nextSS) targetX = nextSS.x + (Math.random() - 0.5) * 2;
+        if (nextSS) targetX = nextSS.x + (this.rng() - 0.5) * 2;
       }
 
       // Avoid bumpers directly ahead
@@ -1663,7 +1978,7 @@ export class TumbleGameEngine {
         let nearSweeper = false;
         for (const sw of stage.sweepers) {
           if (Math.hypot(bot.pos.x - sw.x, bot.pos.z - sw.z) < sw.length + 0.8) {
-            nearSweeper = Math.random() < 0.08 * bot.aiSkill;
+            nearSweeper = this.rng() < 0.08 * bot.aiSkill;
           }
         }
         if (nearGap || nearSweeper) {
@@ -1674,7 +1989,7 @@ export class TumbleGameEngine {
     } else if (stage.stageId === 'hex_drop') {
       // Find nearest solid hex tile on same layer
       if (bot.aiDecisionTimer <= 0) {
-        bot.aiDecisionTimer = 0.22 + Math.random() * 0.25;
+        bot.aiDecisionTimer = 0.22 + this.rng() * 0.25;
         let bestDist = Infinity;
         let bestTile = null;
         for (const tile of stage.hexTiles) {
@@ -1696,7 +2011,7 @@ export class TumbleGameEngine {
       }
       outDir.set(bot.aiTargetX - bot.pos.x, 0, bot.aiTargetZ - bot.pos.z);
       if (outDir.lengthSq() > 0.1) outDir.normalize();
-      if (bot.grounded && bot.aiJumpCooldown <= 0 && Math.random() < 0.045) {
+      if (bot.grounded && bot.aiJumpCooldown <= 0 && this.rng() < 0.045) {
         bot.jumpBufferTimer = 0.1;
         bot.aiJumpCooldown = 0.55;
       }
@@ -1723,7 +2038,7 @@ export class TumbleGameEngine {
         const diff1 = Math.abs(Math.atan2(Math.sin(botA + lowBar.angle), Math.cos(botA + lowBar.angle)));
         const diff2 = Math.abs(Math.atan2(Math.sin(botA + lowBar.angle + Math.PI), Math.cos(botA + lowBar.angle + Math.PI)));
         if (Math.min(diff1, diff2) < 0.38) {
-          if (Math.random() < 0.72 + bot.aiSkill * 0.24) {
+          if (this.rng() < 0.72 + bot.aiSkill * 0.24) {
             bot.jumpBufferTimer = 0.1;
             bot.aiJumpCooldown = 0.52;
           }
@@ -1732,8 +2047,8 @@ export class TumbleGameEngine {
     } else {
       // Crown Blitz: chase nearest active ring or climb toward crown!
       if (bot.aiDecisionTimer <= 0) {
-        bot.aiDecisionTimer = 0.35 + Math.random() * 0.35;
-        if (stage.crownGoal && bot.pos.y > 1.8 && Math.random() < 0.75) {
+        bot.aiDecisionTimer = 0.35 + this.rng() * 0.35;
+        if (stage.crownGoal && bot.pos.y > 1.8 && this.rng() < 0.75) {
           bot.aiTargetX = stage.crownGoal.x;
           bot.aiTargetZ = stage.crownGoal.z;
         } else {
@@ -1752,7 +2067,7 @@ export class TumbleGameEngine {
       }
       outDir.set(bot.aiTargetX - bot.pos.x, 0, bot.aiTargetZ - bot.pos.z);
       if (outDir.lengthSq() > 0.1) outDir.normalize();
-      if (bot.grounded && bot.aiJumpCooldown <= 0 && Math.random() < 0.04) {
+      if (bot.grounded && bot.aiJumpCooldown <= 0 && this.rng() < 0.04) {
         bot.jumpBufferTimer = 0.1;
         bot.aiJumpCooldown = 0.75;
       }
@@ -1851,7 +2166,7 @@ export class TumbleGameEngine {
     }
   }
 
-  private checkRoundEndConditions(): void {
+  private checkRoundEndConditions(dt: number): void {
     const stage = this.activeStage;
     const config = this.config;
     if (!stage || !config) return;
@@ -1868,13 +2183,14 @@ export class TumbleGameEngine {
       } else if (finishedRunners.length >= this.runners.length) {
         shouldEnd = true;
       } else if (
+        !this.isClassroomRoom &&
         config.mode === 'solo_knockout' &&
         finishedRunners.some((r) => r.state.isPlayer) &&
         this.roundElapsed > 8 &&
         this.qualifiedCount >= Math.max(1, this.qualifyQuota - 2) &&
         this.roundTimeLeft > 6
       ) {
-        // Speed up waiting time slightly once player already qualified
+        // Speed up waiting time slightly in local solo mode once player already qualified
         this.roundTimeLeft = Math.min(this.roundTimeLeft, 5.5);
       }
     } else if (stageMeta.category === 'survival') {
@@ -1891,7 +2207,32 @@ export class TumbleGameEngine {
       }
     }
 
+    // In classroom rooms, ONLY the host (teacher) computes and publishes authoritative round results.
+    // Non-host students wait for the host's identical result (with an 8s safety fallback if host disconnects).
+    if (this.isClassroomRoom && !this.isRoomHost) {
+      if (shouldEnd || this.waitingForHostResult) {
+        if (!this.waitingForHostResult) {
+          this.waitingForHostResult = true;
+          this.flushLocalMotion();
+        }
+        this.hostResultWaitElapsed += dt;
+        this.statusBanner = '최종 순위 집계 중...';
+        this.statusBannerTimer = 1.0;
+        if (this.hostResultWaitElapsed >= 8.0) {
+          this.finishRound();
+        }
+      }
+      return;
+    }
+
     if (shouldEnd) {
+      if (this.isClassroomRoom && this.isRoomHost) {
+        // Brief 0.35s grace window so students' final finish/score packets arrive before tallying
+        this.hostFinishGraceTimer += dt;
+        if (this.hostFinishGraceTimer < 0.35) {
+          return;
+        }
+      }
       this.finishRound();
     }
   }

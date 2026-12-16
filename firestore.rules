@@ -9,15 +9,15 @@ service cloud.firestore {
 
     // Primitive Helpers
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
     }
 
     function isValidRoomCode(code) {
-      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+      return code is string && code.size() == 6 && code.matches('^[0-9]{6}$');
     }
 
     function isValidClientId(id) {
-      return id is string && id.size() >= 4 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() >= 4 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_-]+$');
     }
 
     function incoming() {
@@ -59,14 +59,23 @@ service cloud.firestore {
     }
 
     function isValidCoord(val) {
-      return val is number && val >= -500 && val <= 500;
+      return (val is int || val is float) && val >= -500 && val <= 500;
+    }
+
+    function isValidVelocity(val) {
+      return (val is int || val is float) && val >= -100 && val <= 100;
     }
 
     function isValidStageList(arr) {
       return arr is list
         && arr.size() >= 1
         && arr.size() <= 7
-        && arr.hasOnly(['obstacle_sprint', 'whirly_seesaw', 'hex_drop', 'jump_sweeper', 'crown_blitz']);
+        && arr[0] is string
+        && arr.toSet().hasOnly(['obstacle_sprint', 'whirly_seesaw', 'hex_drop', 'jump_sweeper', 'crown_blitz']);
+    }
+
+    function isValidStageId(val) {
+      return val is string && val in ['obstacle_sprint', 'whirly_seesaw', 'hex_drop', 'jump_sweeper', 'crown_blitz'];
     }
 
     // Entity Validation Blueprints (Anti-Update-Gap)
@@ -156,13 +165,13 @@ service cloud.firestore {
           'roomCode', 'hostClientId', 'status', 'mode', 'roundCount',
           'teamCount', 'teamElimination', 'stagePickMode', 'selectedStages',
           'playlist', 'teacherMode', 'fillWithBots', 'currentRoundIdx',
-          'matchSeed', 'roundSeq', 'createdAt', 'updatedAt'
+          'matchSeed', 'roundSeq', 'latestResultId', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'roomCode', 'hostClientId', 'status', 'mode', 'roundCount',
           'teamCount', 'teamElimination', 'stagePickMode', 'selectedStages',
           'playlist', 'teacherMode', 'fillWithBots', 'currentRoundIdx',
-          'matchSeed', 'roundSeq', 'createdAt', 'updatedAt'
+          'matchSeed', 'roundSeq', 'latestResultId', 'createdAt', 'updatedAt'
         ])
         && data.roomCode == roomCode
         && isValidRoomCode(data.roomCode)
@@ -180,6 +189,7 @@ service cloud.firestore {
         && data.currentRoundIdx is int && data.currentRoundIdx >= 0 && data.currentRoundIdx <= 6
         && data.matchSeed is int && data.matchSeed >= 1 && data.matchSeed <= 9999999
         && data.roundSeq is int && data.roundSeq >= 0 && data.roundSeq <= 10000
+        && data.latestResultId is string && data.latestResultId.size() <= 64
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -215,9 +225,9 @@ service cloud.firestore {
         && isValidCoord(data.x)
         && isValidCoord(data.y)
         && isValidCoord(data.z)
-        && data.yaw is number && data.yaw >= -100 && data.yaw <= 100
-        && data.vx is number && data.vx >= -100 && data.vx <= 100
-        && data.vz is number && data.vz >= -100 && data.vz <= 100
+        && isValidVelocity(data.yaw)
+        && isValidVelocity(data.vx)
+        && isValidVelocity(data.vz)
         && data.grounded is bool
         && data.diving is bool
         && data.tumbling is bool
@@ -228,6 +238,34 @@ service cloud.firestore {
         && isNonNegInt(data.finishTimeMs, 600000)
         && data.joinedAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidClassroomRoundResult(data, roomCode) {
+      return data.keys().hasAll([
+          'roomCode', 'roundSeq', 'roundIndex', 'totalRounds', 'stageId',
+          'mode', 'isFinalRound', 'winnerName', 'winnerTeamId',
+          'participants', 'teamStandings', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode', 'roundSeq', 'roundIndex', 'totalRounds', 'stageId',
+          'mode', 'isFinalRound', 'winnerName', 'winnerTeamId',
+          'participants', 'teamStandings', 'createdAt'
+        ])
+        && data.roomCode == roomCode
+        && isValidRoomCode(data.roomCode)
+        && data.roundSeq is int && data.roundSeq >= 0 && data.roundSeq <= 10000
+        && data.roundIndex is int && data.roundIndex >= 0 && data.roundIndex <= 6
+        && data.totalRounds is int && data.totalRounds in [1, 3, 5, 7]
+        && isValidStageId(data.stageId)
+        && data.mode is string && data.mode in ['solo_knockout', 'team_cumulative']
+        && data.isFinalRound is bool
+        && data.winnerName is string && data.winnerName.size() >= 1 && data.winnerName.size() <= 32
+        && data.winnerTeamId is int && data.winnerTeamId >= -1 && data.winnerTeamId <= 3
+        && data.participants is list && data.participants.size() >= 1 && data.participants.size() <= 32
+        && data.participants[0] is map
+        && data.teamStandings is list && data.teamStandings.size() <= 4
+        && (data.teamStandings.size() == 0 || data.teamStandings[0] is map)
+        && data.createdAt is timestamp;
     }
 
     // 1. Private User Profile Collection
@@ -355,8 +393,10 @@ service cloud.firestore {
         && incoming().status == 'waiting'
         && incoming().currentRoundIdx == 0
         && incoming().roundSeq == 0
+        && incoming().latestResultId == ''
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/rooms/$(roomCode)/members/$(incoming().hostClientId));
 
       allow update: if isValidRoomCode(roomCode)
         && isValidClassroomRoom(incoming(), roomCode)
@@ -373,9 +413,9 @@ service cloud.firestore {
             'teacherMode', 'fillWithBots', 'updatedAt'
           ])
           ||
-          // Action 2: Start / Advance Round / Podium / Return Waiting / Close
+          // Action 2: Start / Advance Round / Publish Result / Podium / Return Waiting / Close
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'playlist', 'currentRoundIdx', 'matchSeed', 'roundSeq', 'updatedAt'
+            'status', 'playlist', 'currentRoundIdx', 'matchSeed', 'roundSeq', 'latestResultId', 'updatedAt'
           ])
         );
 
@@ -398,8 +438,13 @@ service cloud.firestore {
           && incoming().kicked == false
           && incoming().joinedAt == request.time
           && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/rooms/$(roomCode))
-          && get(/databases/$(database)/documents/rooms/$(roomCode)).data.status == 'waiting';
+          && (
+            (exists(/databases/$(database)/documents/rooms/$(roomCode))
+              && get(/databases/$(database)/documents/rooms/$(roomCode)).data.status == 'waiting')
+            ||
+            (existsAfter(/databases/$(database)/documents/rooms/$(roomCode))
+              && getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.status == 'waiting')
+          );
 
         allow update: if isValidRoomCode(roomCode)
           && isValidClientId(clientId)
@@ -432,6 +477,23 @@ service cloud.firestore {
         allow delete: if isValidRoomCode(roomCode)
           && isValidClientId(clientId)
           && exists(/databases/$(database)/documents/rooms/$(roomCode));
+      }
+
+      // 6. Authoritative Round Results Subcollection (Shared identical rankings for all room participants)
+      match /results/{resultId} {
+        allow get: if isValidRoomCode(roomCode)
+          && isValidId(resultId)
+          && exists(/databases/$(database)/documents/rooms/$(roomCode));
+
+        allow list: if false;
+
+        allow create: if isValidRoomCode(roomCode)
+          && isValidId(resultId)
+          && isValidClassroomRoundResult(incoming(), roomCode)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomCode));
+
+        allow update, delete: if false;
       }
     }
   }

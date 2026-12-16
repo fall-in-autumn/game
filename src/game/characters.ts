@@ -191,6 +191,137 @@ export interface CharacterRig {
   hatAnchor: THREE.Group;
   shadowDisc: THREE.Mesh;
   playerBeacon?: THREE.Mesh;
+  nameplate?: THREE.Sprite;
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+export function createNameplateSprite(
+  rawName: string,
+  options: {
+    isPlayer?: boolean;
+    teamId?: number | null;
+    roleLabel?: string;
+  } = {}
+): THREE.Sprite {
+  const { isPlayer = false, teamId = null, roleLabel } = options;
+  const trimmed = (rawName || '러너').trim();
+  const cleanName = trimmed.length > 14 ? `${trimmed.slice(0, 13)}…` : trimmed;
+  const labelText = roleLabel ? `${roleLabel} · ${cleanName}` : cleanName;
+
+  const w = 512;
+  const h = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, w, h);
+
+  const fontSize = labelText.length > 12 ? 36 : labelText.length > 8 ? 40 : 44;
+  ctx.font = `800 ${fontSize}px "Pretendard", "Noto Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif`;
+
+  const hasDot = teamId !== null && Boolean(TEAMS[teamId]);
+  const measured = ctx.measureText(labelText).width;
+  const padX = hasDot ? 44 : 34;
+  const boxW = Math.min(w - 16, Math.max(170, measured + padX * 2 + (hasDot ? 20 : 0)));
+  const boxH = 82;
+  const boxX = (w - boxW) / 2;
+  const boxY = (h - boxH) / 2;
+
+  // Crisp pill/card backdrop
+  ctx.fillStyle = isPlayer
+    ? 'rgba(15, 23, 42, 0.92)'
+    : 'rgba(15, 23, 42, 0.84)';
+  drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 24);
+  ctx.fill();
+
+  // Accent border by role/player/team
+  let borderColor = 'rgba(226, 232, 240, 0.55)';
+  if (isPlayer) {
+    borderColor = '#fbbf24';
+  } else if (teamId !== null && TEAMS[teamId]) {
+    borderColor = TEAMS[teamId].hex;
+  } else if (roleLabel === '교사') {
+    borderColor = '#38bdf8';
+  } else if (roleLabel === '1위') {
+    borderColor = '#fbbf24';
+  }
+
+  ctx.lineWidth = isPlayer || roleLabel === '1위' ? 6 : 4.5;
+  ctx.strokeStyle = borderColor;
+  drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 24);
+  ctx.stroke();
+
+  // Optional team color dot
+  let textCenterX = w / 2;
+  if (hasDot && teamId !== null && TEAMS[teamId]) {
+    const dotX = boxX + 30;
+    const dotY = h / 2;
+    ctx.beginPath();
+    ctx.arc(dotX, dotY, 11, 0, Math.PI * 2);
+    ctx.fillStyle = TEAMS[teamId].hex;
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+    textCenterX = w / 2 + 12;
+  }
+
+  // High-contrast label text
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.75)';
+  ctx.shadowBlur = 6;
+  ctx.shadowOffsetY = 2;
+  ctx.fillStyle = isPlayer || roleLabel === '1위' ? '#fef08a' : '#ffffff';
+  ctx.fillText(labelText, textCenterX, h / 2 + 2, boxW - (hasDot ? 62 : 36));
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(2.55, 0.64, 1);
+  sprite.renderOrder = 10;
+  return sprite;
+}
+
+export function disposeCharacterRig(rig: CharacterRig): void {
+  if (rig.nameplate) {
+    const mat = rig.nameplate.material as THREE.SpriteMaterial;
+    if (mat.map) {
+      mat.map.dispose();
+    }
+    mat.dispose();
+  }
 }
 
 /**
@@ -203,9 +334,18 @@ export function buildCharacterRig(
     teamId?: number | null;
     maxAnisotropy?: number;
     castShadow?: boolean;
+    displayName?: string;
+    roleLabel?: string;
   } = {}
 ): CharacterRig {
-  const { isPlayer = false, teamId = null, maxAnisotropy = 4, castShadow = true } = options;
+  const {
+    isPlayer = false,
+    teamId = null,
+    maxAnisotropy = 4,
+    castShadow = true,
+    displayName,
+    roleLabel,
+  } = options;
   const root = new THREE.Group();
   const bodyTilt = new THREE.Group();
   root.add(bodyTilt);
@@ -425,6 +565,18 @@ export function buildCharacterRig(
     root.add(playerBeacon);
   }
 
+  // 10. Floating 3D Nickname Plate (always upright above character, independent of bodyTilt)
+  let nameplate: THREE.Sprite | undefined;
+  if (displayName && displayName.trim().length > 0) {
+    nameplate = createNameplateSprite(displayName, {
+      isPlayer,
+      teamId,
+      roleLabel,
+    });
+    nameplate.position.set(0, isPlayer ? 2.98 : 2.38, 0);
+    root.add(nameplate);
+  }
+
   return {
     root,
     bodyTilt,
@@ -435,6 +587,7 @@ export function buildCharacterRig(
     hatAnchor,
     shadowDisc,
     playerBeacon,
+    nameplate,
   };
 }
 
