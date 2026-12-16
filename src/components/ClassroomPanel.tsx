@@ -32,6 +32,9 @@ interface ClassroomPanelProps {
   myClientId: string | null;
   connected: boolean;
   roomError: string | null;
+  authError?: string | null;
+  collapsed?: boolean;
+  onToggleCollapsed?: () => void;
   defaultNickname: string;
   user: { displayName?: string | null; email?: string | null } | null;
   authReady: boolean;
@@ -50,6 +53,7 @@ interface ClassroomPanelProps {
   onOpenWardrobe: () => void;
   onNavigatePortal: (next: 'teacher' | 'student') => void;
   onClearError: () => void;
+  onClearAuthError?: () => void;
 }
 
 export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
@@ -59,6 +63,9 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
   myClientId,
   connected,
   roomError,
+  authError,
+  collapsed: controlledCollapsed,
+  onToggleCollapsed,
   defaultNickname,
   user,
   authReady,
@@ -77,8 +84,17 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
   onOpenWardrobe,
   onNavigatePortal,
   onClearError,
+  onClearAuthError,
 }) => {
-  const [collapsed, setCollapsed] = useState(false);
+  const [internalCollapsed, setInternalCollapsed] = useState(false);
+  const collapsed = controlledCollapsed ?? internalCollapsed;
+  const toggleCollapsed = () => {
+    if (onToggleCollapsed) {
+      onToggleCollapsed();
+    } else {
+      setInternalCollapsed((c) => !c);
+    }
+  };
   const [nicknameInput, setNicknameInput] = useState(defaultNickname);
   const [roomCodeInput, setRoomCodeInput] = useState(
     initialRoomCode.replace(/[^0-9]/g, '').slice(0, 6)
@@ -182,19 +198,19 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
         type="button"
         onClick={() => {
           soundEngine.playClick();
-          setCollapsed((c) => !c);
+          toggleCollapsed();
         }}
-        className="hud-panel pointer-events-auto mb-1.5 flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold text-slate-200 transition-colors hover:text-white"
+        className="hud-panel pointer-events-auto mb-1.5 flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold text-slate-100 transition-colors hover:text-amber-300"
       >
         {collapsed ? (
           <>
             <ChevronUp className="h-3.5 w-3.5" />
-            {isTeacher ? (room ? '교사 대기실 열기' : '방 만들기 열기') : '학생 입장 창 열기'}
+            {isTeacher ? (room ? '교사 대기실 열기' : '방 만들기 열기') : room ? '학생 대기실 열기' : '학생 입장 창 열기'}
           </>
         ) : (
           <>
             <ChevronDown className="h-3.5 w-3.5" />
-            화면 넓게 보기
+            {room ? '창 접고 광장에서 뛰어다니기' : '창 접고 광장 미리 놀기'}
           </>
         )}
       </button>
@@ -205,17 +221,33 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
         }`}
       >
         <div className="custom-scroll max-h-[74vh] overflow-y-auto p-4 sm:p-5">
-          {/* Error Banner */}
+          {/* Room Error Banner */}
           {roomError && (
             <div className="mb-3 flex items-center justify-between rounded-xl border border-rose-500/40 bg-rose-950/60 px-3.5 py-2 text-xs font-semibold text-rose-200">
               <span>{roomError}</span>
               <button
                 type="button"
                 onClick={onClearError}
-                className="ml-3 text-white hover:text-amber-300"
+                className="ml-3 shrink-0 text-white hover:text-amber-300"
               >
                 닫기
               </button>
+            </div>
+          )}
+
+          {/* Auth Error Banner */}
+          {authError && (
+            <div className="mb-3 flex items-center justify-between rounded-xl border border-amber-400/40 bg-amber-950/60 px-3.5 py-2 text-xs font-semibold text-amber-100">
+              <span className="leading-relaxed">{authError}</span>
+              {onClearAuthError && (
+                <button
+                  type="button"
+                  onClick={onClearAuthError}
+                  className="ml-3 shrink-0 text-white hover:text-amber-300"
+                >
+                  닫기
+                </button>
+              )}
             </div>
           )}
 
@@ -417,6 +449,22 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
                     게임 시작
                   </button>
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-400/25 bg-sky-950/40 px-3.5 py-2 text-xs text-sky-100">
+                <span>
+                  대기 광장 자유 이동 ON · 게임 시작 전까지 <strong className="text-amber-300">WASD · Space · Shift</strong>로 친구들과 함께 뛰어놀 수 있어요!
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.playClick();
+                    toggleCollapsed();
+                  }}
+                  className="font-bold text-amber-300 hover:text-amber-200 whitespace-nowrap"
+                >
+                  창 접고 광장 즐기기 →
+                </button>
               </div>
 
               {/* Body: Left Match Settings + Right Live Waiting Roster */}
@@ -700,6 +748,22 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
                     방 나가기
                   </button>
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-400/25 bg-sky-950/40 px-3.5 py-2 text-xs text-sky-100">
+                <span>
+                  대기 광장 자유 이동 ON · 시작 전까지 <strong className="text-amber-300">WASD · Space · Shift</strong>로 트램펄린·파쿠르·비치볼을 즐겨보세요!
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.playClick();
+                    toggleCollapsed();
+                  }}
+                  className="font-bold text-amber-300 hover:text-amber-200 whitespace-nowrap"
+                >
+                  창 접고 뛰어다니기 →
+                </button>
               </div>
 
               <div className="grid grid-cols-1 gap-4 md:grid-cols-12">

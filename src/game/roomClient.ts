@@ -47,7 +47,8 @@ export interface RoomClientCallbacks {
 }
 
 const VALID_STAGE_IDS: StageId[] = STAGES.map((s) => s.id);
-const MOTION_THROTTLE_MS = 650;
+const MOTION_THROTTLE_PLAYING_MS = 650;
+const MOTION_THROTTLE_WAITING_MS = 900;
 
 function randomRoomCode(): string {
   const codeNum = 100000 + Math.floor(Math.random() * 900000);
@@ -443,7 +444,10 @@ export class ClassroomRoomClient {
         const snapshot = this.buildSnapshot();
         if (snapshot) {
           this.callbacks.onState(snapshot);
-          if (snapshot.status === 'playing' && remoteMotions.length > 0) {
+          if (
+            (snapshot.status === 'playing' || snapshot.status === 'waiting') &&
+            remoteMotions.length > 0
+          ) {
             this.callbacks.onMotions(remoteMotions);
           }
         }
@@ -920,13 +924,20 @@ export class ClassroomRoomClient {
       return;
     }
 
-    if (!stateChanged && now - this.lastMotionSentAt < MOTION_THROTTLE_MS) {
+    const throttleMs =
+      this.roomMeta?.status === 'waiting'
+        ? MOTION_THROTTLE_WAITING_MS
+        : MOTION_THROTTLE_PLAYING_MS;
+
+    if (!stateChanged && now - this.lastMotionSentAt < throttleMs) {
       return;
     }
     if (
       !stateChanged &&
       prev &&
-      Math.hypot(motion.x - prev.x, motion.y - prev.y, motion.z - prev.z) < 0.35
+      Math.hypot(motion.x - prev.x, motion.y - prev.y, motion.z - prev.z) < 0.35 &&
+      prev.diving === motion.diving &&
+      prev.grounded === motion.grounded
     ) {
       return;
     }

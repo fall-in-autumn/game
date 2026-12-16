@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { LogOut, Volume2, VolumeX } from 'lucide-react';
+import { LogOut, Music, Volume2, VolumeX } from 'lucide-react';
 import {
   auth,
+  consumePendingRedirectLogin,
+  formatAuthError,
   loadOrCreateUserProfile,
   recordMatchOutcome,
   sanitizeAppearance,
@@ -152,9 +154,13 @@ export default function App() {
     'none' | 'wardrobe' | 'leaderboard' | 'history' | 'controls'
   >('none');
   const [muted, setMuted] = useState(false);
+  const [bgmEnabled, setBgmEnabled] = useState(true);
+  const [lobbyPanelCollapsed, setLobbyPanelCollapsed] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [syncingResult, setSyncingResult] = useState(false);
   const [webglLost, setWebglLost] = useState(false);
+  const lobbyJoyBaseRef = useRef<HTMLDivElement | null>(null);
+  const lobbyJoyActiveRef = useRef(false);
 
   const profileRef = useRef<UserProfileDoc | null>(null);
   const guestRef = useRef<GuestStore>(guestStore);
@@ -207,19 +213,39 @@ export default function App() {
   const isRoomHost = Boolean(room && myClientId && room.hostClientId === myClientId);
   const portal = routeState.portal;
 
-  // Sync joined waiting-room members & nicknames onto the 3D lobby showcase stage
+  // Unlock Web Audio BGM cleanly on first user interaction anywhere on the page
+  useEffect(() => {
+    const unlockAudio = () => {
+      soundEngine.unlock();
+    };
+    window.addEventListener('pointerdown', unlockAudio, { once: true, capture: true });
+    window.addEventListener('keydown', unlockAudio, { once: true, capture: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockAudio, { capture: true });
+      window.removeEventListener('keydown', unlockAudio, { capture: true });
+    };
+  }, []);
+
+  // Sync wardrobe close-up camera preview mode
+  useEffect(() => {
+    engineRef.current?.setWardrobePreview(activeModal === 'wardrobe');
+  }, [activeModal]);
+
+  // Sync joined waiting-room members & nicknames onto the 3D Sky Festival Waiting Plaza
   useEffect(() => {
     if (phase === 'lobby') {
       engineRef.current?.syncLobbyMembers(room?.members ?? [], myClientId);
     }
   }, [room, myClientId, phase]);
 
-  // Firebase Auth subscription
+  // Firebase Auth subscription + redirect login completion
   useEffect(() => {
+    void consumePendingRedirectLogin();
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
       if (nextUser) {
+        setAuthError(null);
         try {
           const loaded = await loadOrCreateUserProfile(nextUser, guestRef.current.appearance);
           setProfile(loaded);
@@ -236,7 +262,28 @@ export default function App() {
           }
         } catch (err) {
           console.error('Failed to load user profile:', err);
-          setAuthError('프로필 동기화에 실패했습니다. 다시 시도해 주세요.');
+          // Still reflect the signed-in Google account cleanly with a local fallback profile
+          const fallbackName = sanitizeDisplayName(
+            nextUser.displayName || nextUser.email?.split('@')[0] || guestRef.current.displayName
+          );
+          const fallbackApp = sanitizeAppearance(guestRef.current.appearance);
+          const fallbackProfile: UserProfileDoc = {
+            uid: nextUser.uid,
+            displayName: fallbackName,
+            ...fallbackApp,
+            crowns: guestRef.current.crowns,
+            totalScore: guestRef.current.totalScore,
+            soloWins: guestRef.current.soloWins,
+            teamWins: guestRef.current.teamWins,
+            matchesPlayed: guestRef.current.matchesPlayed,
+            roundsQualified: 0,
+            bestRaceMs: guestRef.current.bestRaceMs,
+          };
+          setProfile(fallbackProfile);
+          engineRef.current?.updatePlayerProfile(fallbackApp, fallbackName);
+          if (roomRef.current) {
+            roomClientRef.current?.updateProfile(fallbackName, fallbackApp);
+          }
         }
       } else {
         setProfile(null);
@@ -445,9 +492,9 @@ export default function App() {
     try {
       await signInWithGoogle();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (!msg.includes('popup-closed-by-user')) {
-        setAuthError('Google 로그인을 완료하지 못했습니다.');
+      const formatted = formatAuthError(err);
+      if (formatted) {
+        setAuthError(formatted);
       }
     } finally {
       setAuthLoading(false);
@@ -617,6 +664,25 @@ export default function App() {
     soundEngine.setMuted(next);
   };
 
+  const toggleBgm = () => {
+    soundEngine.unlock();
+    const next = !bgmEnabled;
+    setBgmEnabled(next);
+    soundEngine.setBgmEnabled(next);
+  };
+
+  const updateLobbyJoy = (clientX: number, clientY: number) => {
+    const el = lobbyJoyBaseRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const maxR = rect.width * 0.42;
+    const dx = Math.max(-maxR, Math.min(maxR, clientX - cx)) / maxR;
+    const dy = Math.max(-maxR, Math.min(maxR, clientY - cy)) / maxR;
+    engineRef.current?.setTouchInput(dx, dy);
+  };
+
   const isLobby = phase === 'lobby';
   const isInMatch = phase === 'intro' || phase === 'countdown' || phase === 'playing';
   const isResultOrPodium = (phase === 'round_result' || phase === 'podium') && roundSummary !== null;
@@ -705,11 +771,26 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={toggleBgm}
+              title={bgmEnabled ? '배경음악 끄기' : '배경음악 켜기'}
+              aria-label={bgmEnabled ? '배경음악 끄기' : '배경음악 켜기'}
+              className={`flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
+                bgmEnabled && !muted
+                  ? 'text-amber-400 hover:text-amber-300'
+                  : 'text-slate-500 hover:text-slate-200'
+              }`}
+            >
+              <Music className="h-4 w-4" />
+              <span className="text-xs font-bold">BGM</span>
+            </button>
+            <button
+              type="button"
               onClick={toggleMute}
+              title={muted ? '소리 켜기' : '음소거'}
               aria-label={muted ? '소리 켜기' : '음소거'}
               className="text-slate-400 transition-colors hover:text-white"
             >
-              {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+              {muted ? <VolumeX className="h-4 w-4 text-rose-400" /> : <Volume2 className="h-4 w-4" />}
             </button>
           </nav>
 
@@ -765,8 +846,16 @@ export default function App() {
             <button type="button" onClick={() => setActiveModal('controls')}>
               조작법
             </button>
+            <button
+              type="button"
+              onClick={toggleBgm}
+              aria-label="배경음악 전환"
+              className={bgmEnabled && !muted ? 'text-amber-400' : 'text-slate-500'}
+            >
+              <Music className="h-3.5 w-3.5" />
+            </button>
             <button type="button" onClick={toggleMute} aria-label="음소거 전환">
-              {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+              {muted ? <VolumeX className="h-3.5 w-3.5 text-rose-400" /> : <Volume2 className="h-3.5 w-3.5" />}
             </button>
           </div>
         </div>
@@ -795,6 +884,9 @@ export default function App() {
           myClientId={myClientId}
           connected={roomConnected}
           roomError={roomError}
+          authError={authError}
+          collapsed={lobbyPanelCollapsed}
+          onToggleCollapsed={() => setLobbyPanelCollapsed((c) => !c)}
           defaultNickname={
             portal === 'teacher'
               ? profile?.displayName || '선생님'
@@ -817,7 +909,77 @@ export default function App() {
           onOpenWardrobe={() => setActiveModal('wardrobe')}
           onNavigatePortal={handleNavigatePortal}
           onClearError={() => setRoomError(null)}
+          onClearAuthError={() => setAuthError(null)}
         />
+      )}
+
+      {/* PUBG-style Waiting Plaza Play Controls when bottom panel is collapsed */}
+      {isLobby && activeModal === 'none' && lobbyPanelCollapsed && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-14 z-10 flex items-end justify-between px-4 sm:px-6">
+          {/* Mobile Virtual Joystick in Waiting Plaza */}
+          <div
+            ref={lobbyJoyBaseRef}
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              lobbyJoyActiveRef.current = true;
+              updateLobbyJoy(e.clientX, e.clientY);
+            }}
+            onPointerMove={(e) => {
+              if (!lobbyJoyActiveRef.current) return;
+              updateLobbyJoy(e.clientX, e.clientY);
+            }}
+            onPointerUp={() => {
+              lobbyJoyActiveRef.current = false;
+              engineRef.current?.setTouchInput(0, 0);
+            }}
+            onPointerCancel={() => {
+              lobbyJoyActiveRef.current = false;
+              engineRef.current?.setTouchInput(0, 0);
+            }}
+            className="hud-panel pointer-events-auto flex h-24 w-24 items-center justify-center rounded-full lg:hidden"
+          >
+            <div className="h-10 w-10 rounded-full bg-amber-400/75" />
+          </div>
+
+          {/* Desktop Subtle Plaza Controls Hint */}
+          <div className="hud-panel mx-auto hidden items-center gap-3 rounded-xl px-4 py-2 text-xs text-slate-200 lg:flex">
+            <span className="font-bold text-amber-300">
+              {room ? `방 ${room.roomCode} 대기 광장` : '하늘 축제 대기 광장'}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>WASD / 방향키 이동</span>
+            <span aria-hidden="true">·</span>
+            <span>Space 점프</span>
+            <span aria-hidden="true">·</span>
+            <span>Shift 다이브</span>
+            <span aria-hidden="true">·</span>
+            <span>드래그 / Q·E 시점</span>
+          </div>
+
+          {/* Mobile Jump & Dive Buttons in Waiting Plaza */}
+          <div className="pointer-events-auto flex items-center gap-2 lg:hidden">
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                engineRef.current?.triggerPlayerDive();
+              }}
+              className="hud-panel-strong flex h-14 w-14 items-center justify-center rounded-full text-xs font-extrabold text-sky-300 active:scale-95"
+            >
+              다이브
+            </button>
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                engineRef.current?.triggerPlayerJump();
+              }}
+              className="flex h-16 w-16 items-center justify-center rounded-full bg-amber-500 text-xs font-black text-slate-950 shadow-lg active:scale-95"
+            >
+              점프
+            </button>
+          </div>
+        </div>
       )}
 
       {/* In-Game HUD */}
@@ -825,6 +987,10 @@ export default function App() {
         <GameHud
           hud={hud}
           roomCode={room?.roomCode || null}
+          bgmEnabled={bgmEnabled}
+          muted={muted}
+          onToggleBgm={toggleBgm}
+          onToggleMute={toggleMute}
           onExitMatch={handleBackToLobby}
           onTouchMove={(x, z) => engineRef.current?.setTouchInput(x, z)}
           onJump={() => engineRef.current?.triggerPlayerJump()}

@@ -13,7 +13,13 @@ import {
   RoomMember,
   RoomSnapshot,
 } from './roomTypes';
-import { buildShowcaseStage, buildStage, StageBuildResult } from './stages';
+import {
+  buildLobbyPlazaStage,
+  buildShowcaseStage,
+  buildStage,
+  LobbyPlazaBuildResult,
+  StageBuildResult,
+} from './stages';
 import {
   BOT_NAMES,
   buildPlaylist,
@@ -137,14 +143,16 @@ export class TumbleGameEngine {
 
   // Stage & showcase containers
   private activeStage: StageBuildResult | null = null;
+  private lobbyPlaza: LobbyPlazaBuildResult | null = null;
   private showcaseStage: { group: THREE.Group; dispose: () => void } | null = null;
   private runnersGroup = new THREE.Group();
   private fxGroup = new THREE.Group();
   private confetti: ConfettiPiece[] = [];
+  private wardrobePreviewActive = false;
 
-  // Lobby showcase rigs
-  private lobbyHeroRig: CharacterRig | null = null;
+  // Podium showcase rigs
   private lobbyBuddyRigs: { rig: CharacterRig; baseX: number; baseZ: number; phase: number }[] = [];
+  private plazaRunnerMeta = new Map<string, string>();
 
   // Tournament & round state
   private phase: GamePhase = 'lobby';
@@ -312,9 +320,12 @@ export class TumbleGameEngine {
   private handleKeyDown = (e: KeyboardEvent): void => {
     const tag = (e.target as HTMLElement)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    soundEngine.unlock();
     const code = e.code;
     this.keys.add(code);
-    if (this.phase === 'playing') {
+    const canControl =
+      this.phase === 'playing' || (this.phase === 'lobby' && !this.wardrobePreviewActive);
+    if (canControl) {
       if (code === 'Space') {
         e.preventDefault();
         this.triggerPlayerJump();
@@ -350,18 +361,26 @@ export class TumbleGameEngine {
     this.touchMoveZ = z;
   }
 
+  public setWardrobePreview(active: boolean): void {
+    this.wardrobePreviewActive = active;
+  }
+
   public triggerPlayerJump(): void {
     const player = this.runners.find((r) => r.state.isPlayer);
-    if (player && this.phase === 'playing' && !player.state.eliminated && !player.state.finished) {
+    const canJump =
+      this.phase === 'playing' || (this.phase === 'lobby' && !this.wardrobePreviewActive);
+    if (player && canJump && !player.state.eliminated && !player.state.finished) {
       player.jumpBufferTimer = 0.14;
     }
   }
 
   public triggerPlayerDive(): void {
     const player = this.runners.find((r) => r.state.isPlayer);
+    const canDive =
+      this.phase === 'playing' || (this.phase === 'lobby' && !this.wardrobePreviewActive);
     if (
       player &&
-      this.phase === 'playing' &&
+      canDive &&
       !player.state.eliminated &&
       !player.state.finished &&
       player.diveCooldown <= 0 &&
@@ -375,11 +394,7 @@ export class TumbleGameEngine {
     this.playerAppearance = { ...appearance };
     this.playerDisplayName = displayName || '플레이어';
     if (this.phase === 'lobby') {
-      if (this.lobbyMembersCache.length > 0) {
-        this.rebuildLobbyFromMembers();
-      } else {
-        this.rebuildLobbyHero();
-      }
+      this.syncPlazaRunners();
     }
   }
 
@@ -390,16 +405,11 @@ export class TumbleGameEngine {
     }));
     this.lobbyMyClientId = myClientId;
     if (this.phase === 'lobby') {
-      this.rebuildLobbyFromMembers();
+      this.syncPlazaRunners();
     }
   }
 
   private clearLobbyRigs(): void {
-    if (this.lobbyHeroRig) {
-      this.runnersGroup.remove(this.lobbyHeroRig.root);
-      disposeCharacterRig(this.lobbyHeroRig);
-      this.lobbyHeroRig = null;
-    }
     for (const b of this.lobbyBuddyRigs) {
       this.runnersGroup.remove(b.rig.root);
       disposeCharacterRig(b.rig);
@@ -413,6 +423,11 @@ export class TumbleGameEngine {
       this.activeStage.dispose();
       this.activeStage = null;
     }
+    if (this.lobbyPlaza) {
+      this.scene.remove(this.lobbyPlaza.group);
+      this.lobbyPlaza.dispose();
+      this.lobbyPlaza = null;
+    }
     if (this.showcaseStage) {
       this.scene.remove(this.showcaseStage.group);
       this.showcaseStage.dispose();
@@ -422,6 +437,7 @@ export class TumbleGameEngine {
       disposeCharacterRig(r.rig);
     }
     this.clearLobbyRigs();
+    this.plazaRunnerMeta.clear();
     while (this.runnersGroup.children.length > 0) {
       this.runnersGroup.remove(this.runnersGroup.children[0]);
     }
@@ -441,127 +457,189 @@ export class TumbleGameEngine {
     this.hostResultWaitElapsed = 0;
     this.hostFinishGraceTimer = 0;
     this.spectateTargetId = 'overview';
+    this.camYaw = 0;
     this.phase = 'lobby';
     this.callbacks.onPhaseChange('lobby');
-    this.scene.background = new THREE.Color(0x7dd3fc);
-    this.scene.fog = new THREE.Fog(0xbae6fd, 45, 160);
+    soundEngine.setBgmTrack('lobby');
 
-    this.showcaseStage = buildShowcaseStage(this.maxAnisotropy);
-    this.scene.add(this.showcaseStage.group);
+    this.scene.background = new THREE.Color(0x60a5fa);
+    this.scene.fog = new THREE.Fog(0xbae6fd, 58, 210);
 
-    if (this.lobbyMembersCache.length > 0) {
-      this.rebuildLobbyFromMembers();
-    } else {
-      this.rebuildDefaultLobby();
-    }
+    this.lobbyPlaza = buildLobbyPlazaStage(this.maxAnisotropy);
+    this.scene.add(this.lobbyPlaza.group);
 
-    this.camera.position.set(0, 3.6, 8.8);
-    this.camera.lookAt(0, 1.3, -1);
+    this.syncPlazaRunners();
+
+    this.camera.position.set(0, 6.2, 14.5);
+    this.camera.lookAt(0, 1.5, 0);
     this.emitHud();
   }
 
-  private rebuildDefaultLobby(): void {
-    this.clearLobbyRigs();
-    this.rebuildLobbyHero();
+  private syncPlazaRunners(): void {
+    if (!this.lobbyPlaza || this.phase !== 'lobby') return;
 
-    // Add 5 friendly AI buddies bouncing in the lobby background with floating nicknames
-    const buddySpots: [number, number][] = [
-      [-4.6, -2.5],
-      [4.6, -2.5],
-      [-2.9, -3.5],
-      [2.9, -3.5],
-      [0, -3.5],
-    ];
-    buddySpots.forEach(([bx, bz], i) => {
-      const rig = buildCharacterRig(randomBotAppearance(i + 2), {
-        maxAnisotropy: this.maxAnisotropy,
-        castShadow: !this.isSoftwareGl,
-        displayName: BOT_NAMES[i] || `러너 ${i + 1}`,
-      });
-      const py = i === 4 ? 1.5 : i === 2 ? 0.95 : i === 3 ? 0.6 : 0;
-      rig.root.position.set(bx, py, bz);
-      rig.root.rotation.y = Math.atan2(-bx, 6 - bz) * 0.4;
-      this.runnersGroup.add(rig.root);
-      this.lobbyBuddyRigs.push({ rig, baseX: bx, baseZ: bz, phase: i * 1.1 });
-    });
-  }
-
-  private rebuildLobbyFromMembers(): void {
-    if (this.lobbyMembersCache.length === 0) {
-      this.rebuildDefaultLobby();
-      return;
+    interface PlazaSpec {
+      id: string;
+      name: string;
+      roleLabel?: string;
+      isPlayer: boolean;
+      isRemote: boolean;
+      appearance: CharacterAppearance;
     }
-    this.clearLobbyRigs();
 
-    const selfMember = this.lobbyMembersCache.find((m) => m.clientId === this.lobbyMyClientId);
-    const others = this.lobbyMembersCache
-      .filter((m) => m.clientId !== this.lobbyMyClientId)
-      .slice(0, 15);
-
-    if (selfMember) {
-      this.lobbyHeroRig = buildCharacterRig(selfMember.appearance, {
-        isPlayer: true,
-        maxAnisotropy: this.maxAnisotropy,
-        castShadow: !this.isSoftwareGl,
-        displayName: selfMember.nickname,
-        roleLabel: selfMember.role === 'teacher' ? '교사' : undefined,
+    const desired: PlazaSpec[] = [];
+    if (this.lobbyMembersCache.length > 0) {
+      const selfMember = this.lobbyMembersCache.find((m) => m.clientId === this.lobbyMyClientId);
+      if (selfMember) {
+        desired.push({
+          id: selfMember.clientId,
+          name: selfMember.nickname,
+          roleLabel: selfMember.role === 'teacher' ? '교사' : undefined,
+          isPlayer: true,
+          isRemote: false,
+          appearance: { ...selfMember.appearance },
+        });
+      } else {
+        desired.push({
+          id: 'local_plaza_player',
+          name: this.playerDisplayName,
+          isPlayer: true,
+          isRemote: false,
+          appearance: { ...this.playerAppearance },
+        });
+      }
+      const others = this.lobbyMembersCache
+        .filter((m) => m.clientId !== this.lobbyMyClientId)
+        .slice(0, 19);
+      others.forEach((m) => {
+        desired.push({
+          id: m.clientId,
+          name: m.nickname,
+          roleLabel: m.role === 'teacher' ? '교사' : undefined,
+          isPlayer: false,
+          isRemote: true,
+          appearance: { ...m.appearance },
+        });
       });
-      this.lobbyHeroRig.root.position.set(0, 0, 1.5);
-      this.lobbyHeroRig.root.scale.setScalar(1.16);
-      this.runnersGroup.add(this.lobbyHeroRig.root);
     } else {
-      this.rebuildLobbyHero();
-    }
-
-    // Arrange joined classmates & teacher neatly across the showcase stage
-    const showcaseSpots: [number, number, number][] = [
-      [-2.8, 0.95, -3.5],
-      [2.8, 0.6, -3.5],
-      [0, 1.5, -3.5],
-      [-4.6, 0, -2.0],
-      [4.6, 0, -2.0],
-      [-2.7, 0, -0.5],
-      [2.7, 0, -0.5],
-      [-5.6, 0, 0.2],
-      [5.6, 0, 0.2],
-      [-4.1, 0, 1.5],
-      [4.1, 0, 1.5],
-      [-6.5, 0, -1.2],
-      [6.5, 0, -1.2],
-      [-1.5, 0, -1.6],
-      [1.5, 0, -1.6],
-    ];
-
-    others.forEach((m, idx) => {
-      const [bx, py, bz] = showcaseSpots[idx % showcaseSpots.length];
-      const rig = buildCharacterRig(m.appearance, {
-        isPlayer: false,
-        maxAnisotropy: this.maxAnisotropy,
-        castShadow: !this.isSoftwareGl,
-        displayName: m.nickname,
-        roleLabel: m.role === 'teacher' ? '교사' : undefined,
+      desired.push({
+        id: 'local_plaza_player',
+        name: this.playerDisplayName,
+        isPlayer: true,
+        isRemote: false,
+        appearance: { ...this.playerAppearance },
       });
-      rig.root.position.set(bx, py, bz);
-      rig.root.rotation.y = Math.atan2(-bx, 7 - bz) * 0.45;
-      this.runnersGroup.add(rig.root);
-      this.lobbyBuddyRigs.push({ rig, baseX: bx, baseZ: bz, phase: idx * 0.95 });
-    });
-  }
-
-  private rebuildLobbyHero(): void {
-    if (this.lobbyHeroRig) {
-      this.runnersGroup.remove(this.lobbyHeroRig.root);
-      disposeCharacterRig(this.lobbyHeroRig);
+      for (let i = 0; i < 5; i++) {
+        desired.push({
+          id: `plaza_bot_${i}`,
+          name: BOT_NAMES[i] || `러너 ${i + 1}`,
+          isPlayer: false,
+          isRemote: false,
+          appearance: randomBotAppearance(i + 2),
+        });
+      }
     }
-    this.lobbyHeroRig = buildCharacterRig(this.playerAppearance, {
-      isPlayer: true,
-      maxAnisotropy: this.maxAnisotropy,
-      castShadow: !this.isSoftwareGl,
-      displayName: this.playerDisplayName,
+
+    const existingMap = new Map(this.runners.map((r) => [r.state.id, r]));
+    const nextRunners: RunnerEntity[] = [];
+    const desiredIds = new Set(desired.map((d) => d.id));
+
+    // Remove runners no longer in the plaza
+    for (const r of this.runners) {
+      if (!desiredIds.has(r.state.id)) {
+        this.runnersGroup.remove(r.rig.root);
+        disposeCharacterRig(r.rig);
+        this.plazaRunnerMeta.delete(r.state.id);
+      }
+    }
+
+    desired.forEach((spec, idx) => {
+      const appearanceSig = JSON.stringify({
+        n: spec.name,
+        r: spec.roleLabel || '',
+        a: spec.appearance,
+        p: spec.isPlayer,
+      });
+      const existing = existingMap.get(spec.id);
+      if (existing) {
+        const prevSig = this.plazaRunnerMeta.get(spec.id);
+        if (prevSig !== appearanceSig) {
+          this.runnersGroup.remove(existing.rig.root);
+          disposeCharacterRig(existing.rig);
+          const newRig = buildCharacterRig(spec.appearance, {
+            isPlayer: spec.isPlayer,
+            maxAnisotropy: this.maxAnisotropy,
+            castShadow: !this.isSoftwareGl,
+            displayName: spec.name,
+            roleLabel: spec.roleLabel,
+          });
+          newRig.root.position.copy(existing.pos);
+          newRig.root.rotation.y = existing.yaw;
+          this.runnersGroup.add(newRig.root);
+          existing.rig = newRig;
+          existing.state.name = spec.name;
+          existing.state.appearance = { ...spec.appearance };
+          existing.state.isPlayer = spec.isPlayer;
+          existing.state.isRemote = spec.isRemote;
+          this.plazaRunnerMeta.set(spec.id, appearanceSig);
+        }
+        nextRunners.push(existing);
+      } else {
+        const spawn =
+          this.lobbyPlaza!.spawnPoints[idx % this.lobbyPlaza!.spawnPoints.length];
+        const rig = buildCharacterRig(spec.appearance, {
+          isPlayer: spec.isPlayer,
+          maxAnisotropy: this.maxAnisotropy,
+          castShadow: !this.isSoftwareGl,
+          displayName: spec.name,
+          roleLabel: spec.roleLabel,
+        });
+        const initYaw = spec.isPlayer ? Math.PI : Math.atan2(-spawn.x, -spawn.z);
+        rig.root.position.copy(spawn);
+        rig.root.rotation.y = initYaw;
+        this.runnersGroup.add(rig.root);
+        this.plazaRunnerMeta.set(spec.id, appearanceSig);
+
+        nextRunners.push({
+          state: {
+            id: spec.id,
+            name: spec.name,
+            isPlayer: spec.isPlayer,
+            isRemote: spec.isRemote,
+            teamId: null,
+            appearance: { ...spec.appearance },
+            eliminated: false,
+            cumulativeScore: 0,
+            roundScore: 0,
+            finished: false,
+            finishTimeMs: null,
+            survivedSec: 0,
+            ringsCollected: 0,
+            grabbedCrown: false,
+            roundRank: idx + 1,
+          },
+          rig,
+          pos: spawn.clone(),
+          vel: new THREE.Vector3(),
+          yaw: initYaw,
+          grounded: true,
+          coyoteTimer: 0,
+          jumpBufferTimer: 0,
+          diveTimer: 0,
+          diveCooldown: 0,
+          tumbleTimer: 0,
+          checkpointIdx: 0,
+          aiSkill: 0.8,
+          aiLaneOffset: 0,
+          aiDecisionTimer: 0.6 + idx * 0.35,
+          aiTargetX: (idx % 2 === 0 ? -1 : 1) * 8,
+          aiTargetZ: -4 + (idx % 3) * 4,
+          aiJumpCooldown: 0.8,
+        });
+      }
     });
-    this.lobbyHeroRig.root.position.set(0, 0, 1.4);
-    this.lobbyHeroRig.root.scale.setScalar(1.22);
-    this.runnersGroup.add(this.lobbyHeroRig.root);
+
+    this.runners = nextRunners;
   }
 
   public startTournament(config: MatchConfig): void {
@@ -710,10 +788,24 @@ export class TumbleGameEngine {
   }
 
   public applyRemoteMotions(motions: RemoteRunnerMotion[]): void {
-    if (this.phase !== 'playing' && this.phase !== 'countdown') return;
+    if (this.phase !== 'playing' && this.phase !== 'countdown' && this.phase !== 'lobby') return;
+    const isLobbyPhase = this.phase === 'lobby';
     for (const m of motions) {
       const runner = this.runners.find((r) => r.state.isRemote && r.state.id === m.clientId);
       if (!runner) continue;
+      // Ignore uninitialized (0,0,0) resting coords in lobby so newly joined peers stay spread at spawn points until they move
+      if (
+        isLobbyPhase &&
+        !runner.remoteTargetPos &&
+        m.x === 0 &&
+        m.y === 0 &&
+        m.z === 0 &&
+        m.vx === 0 &&
+        m.vz === 0 &&
+        m.yaw === 0
+      ) {
+        continue;
+      }
       if (!runner.remoteTargetPos) {
         runner.remoteTargetPos = new THREE.Vector3(m.x, m.y, m.z);
       } else {
@@ -724,6 +816,8 @@ export class TumbleGameEngine {
       runner.grounded = m.grounded;
       runner.diveTimer = m.diving ? 0.25 : 0;
       runner.tumbleTimer = m.tumbling ? 0.25 : 0;
+
+      if (isLobbyPhase) continue;
 
       if (m.finished && !runner.state.finished) {
         runner.state.finished = true;
@@ -913,6 +1007,7 @@ export class TumbleGameEngine {
     this.scene.add(this.activeStage.group);
     this.scene.background = new THREE.Color(this.activeStage.skyTopHex);
     this.scene.fog = new THREE.Fog(this.activeStage.skyFogHex, 60, 210);
+    soundEngine.setBgmTrack('match');
 
     // Filter active non-eliminated participants
     const activeParticipants = this.participants.filter((p) => !p.eliminated);
@@ -1012,6 +1107,7 @@ export class TumbleGameEngine {
     this.clearActiveWorld();
     this.phase = 'podium';
     this.callbacks.onPhaseChange('podium');
+    soundEngine.setBgmTrack('podium');
     this.scene.background = new THREE.Color(0x60a5fa);
     this.scene.fog = new THREE.Fog(0xbfdbfe, 45, 160);
 
@@ -1166,18 +1262,391 @@ export class TumbleGameEngine {
   }
 
   private updateLobby(dt: number): void {
-    if (this.lobbyHeroRig) {
-      this.lobbyHeroRig.root.rotation.y = Math.sin(this.elapsed * 0.7) * 0.35;
-      animateCharacterRig(this.lobbyHeroRig, 0.8, true, 0, 0, false, this.elapsed, dt);
+    const plaza = this.lobbyPlaza;
+    if (!plaza) return;
+
+    if (!this.wardrobePreviewActive) {
+      if (this.keys.has('KeyQ')) this.camYaw += 2.2 * dt;
+      if (this.keys.has('KeyE')) this.camYaw -= 2.2 * dt;
     }
-    for (const b of this.lobbyBuddyRigs) {
-      animateCharacterRig(b.rig, 1.5, true, 0, 0, true, this.elapsed + b.phase, dt);
+
+    // Animate Sky Festival Plaza scenery & interactive props
+    for (const b of plaza.balloons) {
+      b.group.position.y = b.baseY + Math.sin(this.elapsed * 0.75 + b.phase) * 1.4;
+      b.group.rotation.y = Math.sin(this.elapsed * 0.3 + b.phase) * 0.25;
     }
-    const camX = Math.sin(this.elapsed * 0.25) * 1.4;
-    this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, camX, 3, dt);
-    this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, 3.3, 3, dt);
-    this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, 8.6, 3, dt);
-    this.camera.lookAt(0, 1.4, -0.5);
+    plaza.peakStar.rotation.y = this.elapsed * 2.2;
+    plaza.peakStar.position.y = 7.2 + Math.sin(this.elapsed * 3.0) * 0.28;
+
+    for (const tt of plaza.turntables) {
+      tt.angle += tt.omega * dt;
+      tt.mesh.rotation.y = tt.angle;
+    }
+    for (const b of plaza.bumpers) {
+      if (b.pulseTimer > 0) {
+        b.pulseTimer = Math.max(0, b.pulseTimer - dt);
+        const s = 1 + Math.sin((b.pulseTimer / 0.22) * Math.PI) * 0.24;
+        b.mesh.scale.set(s, 1 / Math.sqrt(s), s);
+      } else {
+        b.mesh.scale.set(1, 1, 1);
+      }
+    }
+
+    const ball = plaza.beachBall;
+    const plazaPointsOfInterest: [number, number][] = [
+      [ball.pos.x, ball.pos.z],
+      [11.5, -7.5],
+      [-11.5, 10.0],
+      [-12.5, -3.5],
+      [9.5, 10.0],
+      [0, -2.0],
+    ];
+
+    for (const runner of this.runners) {
+      if (runner.state.isRemote) {
+        if (runner.remoteTargetPos) {
+          runner.pos.x += runner.vel.x * dt * 0.35;
+          runner.pos.z += runner.vel.z * dt * 0.35;
+          runner.pos.x = THREE.MathUtils.damp(runner.pos.x, runner.remoteTargetPos.x, 6.5, dt);
+          runner.pos.y = THREE.MathUtils.damp(runner.pos.y, runner.remoteTargetPos.y, 8.5, dt);
+          runner.pos.z = THREE.MathUtils.damp(runner.pos.z, runner.remoteTargetPos.z, 6.5, dt);
+        }
+        if (runner.remoteTargetYaw !== undefined) {
+          let diff = runner.remoteTargetYaw - runner.yaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          runner.yaw += diff * Math.min(1, 12 * dt);
+        }
+        runner.rig.root.position.copy(runner.pos);
+        runner.rig.root.rotation.y = runner.yaw;
+        animateCharacterRig(
+          runner.rig,
+          Math.hypot(runner.vel.x, runner.vel.z),
+          runner.grounded,
+          runner.diveTimer,
+          runner.tumbleTimer,
+          false,
+          this.elapsed,
+          dt
+        );
+        continue;
+      }
+
+      if (runner.diveTimer > 0) runner.diveTimer = Math.max(0, runner.diveTimer - dt);
+      if (runner.diveCooldown > 0) runner.diveCooldown = Math.max(0, runner.diveCooldown - dt);
+      if (runner.tumbleTimer > 0) runner.tumbleTimer = Math.max(0, runner.tumbleTimer - dt);
+      if (runner.jumpBufferTimer > 0) runner.jumpBufferTimer = Math.max(0, runner.jumpBufferTimer - dt);
+      if (runner.aiJumpCooldown > 0) runner.aiJumpCooldown = Math.max(0, runner.aiJumpCooldown - dt);
+
+      _moveDir.set(0, 0, 0);
+      if (runner.state.isPlayer) {
+        if (!this.wardrobePreviewActive) {
+          let ix = this.touchMoveX;
+          let iz = this.touchMoveZ;
+          if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) iz -= 1;
+          if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) iz += 1;
+          if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) ix -= 1;
+          if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) ix += 1;
+
+          if (ix !== 0 || iz !== 0) {
+            const len = Math.hypot(ix, iz);
+            ix /= len;
+            iz /= len;
+            const cos = Math.cos(this.camYaw);
+            const sin = Math.sin(this.camYaw);
+            _moveDir.set(ix * cos + iz * sin, 0, -ix * sin + iz * cos);
+          }
+        }
+      } else {
+        // Cheerful AI plaza buddies wandering & playing before entering a room
+        runner.aiDecisionTimer -= dt;
+        if (runner.aiDecisionTimer <= 0) {
+          runner.aiDecisionTimer = 2.4 + Math.random() * 2.8;
+          const pick = plazaPointsOfInterest[Math.floor(Math.random() * plazaPointsOfInterest.length)];
+          runner.aiTargetX = THREE.MathUtils.clamp(pick[0] + (Math.random() - 0.5) * 6, -17, 17);
+          runner.aiTargetZ = THREE.MathUtils.clamp(pick[1] + (Math.random() - 0.5) * 6, -17, 17);
+        }
+        const dx = runner.aiTargetX - runner.pos.x;
+        const dz = runner.aiTargetZ - runner.pos.z;
+        if (dx * dx + dz * dz > 1.8) {
+          _moveDir.set(dx, 0, dz).normalize();
+        }
+        if (runner.grounded && runner.aiJumpCooldown <= 0 && Math.random() < 0.015) {
+          runner.jumpBufferTimer = 0.1;
+          runner.aiJumpCooldown = 1.6;
+        }
+      }
+
+      const maxSpeed = runner.state.isPlayer ? 10.4 : 6.6;
+      const accel = runner.grounded ? 40 : 16;
+      if (runner.diveTimer <= 0 && runner.tumbleTimer <= 0) {
+        if (_moveDir.lengthSq() > 0.001) {
+          const targetVx = _moveDir.x * maxSpeed;
+          const targetVz = _moveDir.z * maxSpeed;
+          runner.vel.x = THREE.MathUtils.damp(runner.vel.x, targetVx, accel * 0.25, dt);
+          runner.vel.z = THREE.MathUtils.damp(runner.vel.z, targetVz, accel * 0.25, dt);
+          const targetYaw = Math.atan2(_moveDir.x, _moveDir.z);
+          let diff = targetYaw - runner.yaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          runner.yaw += diff * Math.min(1, 14 * dt);
+        } else if (runner.grounded) {
+          runner.vel.x = THREE.MathUtils.damp(runner.vel.x, 0, 12, dt);
+          runner.vel.z = THREE.MathUtils.damp(runner.vel.z, 0, 12, dt);
+        }
+      } else {
+        runner.vel.x *= 1 - 1.2 * dt;
+        runner.vel.z *= 1 - 1.2 * dt;
+      }
+
+      if (runner.grounded) {
+        runner.coyoteTimer = 0.12;
+      } else {
+        runner.coyoteTimer = Math.max(0, runner.coyoteTimer - dt);
+      }
+
+      if (runner.jumpBufferTimer > 0 && runner.coyoteTimer > 0 && runner.tumbleTimer <= 0) {
+        runner.vel.y = 11.4;
+        runner.grounded = false;
+        runner.coyoteTimer = 0;
+        runner.jumpBufferTimer = 0;
+        if (runner.state.isPlayer) soundEngine.playJump();
+      }
+
+      runner.vel.y -= 28.5 * dt;
+      const prevY = runner.pos.y;
+      runner.pos.x += runner.vel.x * dt;
+      runner.pos.y += runner.vel.y * dt;
+      runner.pos.z += runner.vel.z * dt;
+
+      // Ground collisions against Plaza platforms & turntable
+      runner.grounded = false;
+      const footPad = 0.42;
+      for (const p of plaza.platforms) {
+        if (
+          Math.abs(runner.pos.x - p.x) <= p.w / 2 + footPad &&
+          Math.abs(runner.pos.z - p.z) <= p.d / 2 + footPad
+        ) {
+          const surfaceY = p.y + p.h / 2;
+          if (runner.vel.y <= 0.6 && prevY >= surfaceY - 0.75 && runner.pos.y <= surfaceY + 0.12) {
+            runner.pos.y = surfaceY;
+            if (p.bouncy) {
+              runner.vel.y = p.bounceVelocity || 17.5;
+              runner.grounded = false;
+              if (runner.state.isPlayer) soundEngine.playBounce();
+            } else {
+              runner.vel.y = 0;
+              runner.grounded = true;
+            }
+            break;
+          }
+        }
+      }
+
+      if (!runner.grounded) {
+        for (const tt of plaza.turntables) {
+          const dx = runner.pos.x - tt.x;
+          const dz = runner.pos.z - tt.z;
+          if (Math.hypot(dx, dz) <= tt.radius + 0.25) {
+            const surfaceY = tt.y;
+            if (runner.vel.y <= 0.6 && prevY >= surfaceY - 0.75 && runner.pos.y <= surfaceY + 0.12) {
+              runner.pos.y = surfaceY;
+              runner.vel.y = 0;
+              runner.grounded = true;
+              const dAngle = tt.omega * dt;
+              const cos = Math.cos(dAngle);
+              const sin = Math.sin(dAngle);
+              runner.pos.x = tt.x + (dx * cos + dz * sin);
+              runner.pos.z = tt.z + (-dx * sin + dz * cos);
+              break;
+            }
+          }
+        }
+      }
+
+      // Plaza pinball bumpers
+      for (const b of plaza.bumpers) {
+        if (runner.pos.y > b.y + b.height + 0.3 || runner.pos.y + 1.5 < b.y) continue;
+        const dx = runner.pos.x - b.x;
+        const dz = runner.pos.z - b.z;
+        const minD = b.radius + 0.48;
+        const dSq = dx * dx + dz * dz;
+        if (dSq < minD * minD && dSq > 0.0001) {
+          const d = Math.sqrt(dSq);
+          const nx = dx / d;
+          const nz = dz / d;
+          runner.pos.x = b.x + nx * (minD + 0.05);
+          runner.pos.z = b.z + nz * (minD + 0.05);
+          runner.vel.x = nx * b.impulse;
+          runner.vel.z = nz * b.impulse;
+          runner.vel.y = Math.max(runner.vel.y, 4.5);
+          runner.tumbleTimer = 0.22;
+          b.pulseTimer = 0.22;
+          if (runner.state.isPlayer) soundEngine.playBounce();
+        }
+      }
+
+      // Kick the giant beach ball!
+      const bdx = ball.pos.x - runner.pos.x;
+      const bdy = ball.pos.y - (runner.pos.y + 0.85);
+      const bdz = ball.pos.z - runner.pos.z;
+      const hitDist = ball.radius + 0.62;
+      const bdSq = bdx * bdx + bdy * bdy + bdz * bdz;
+      if (bdSq < hitDist * hitDist && bdSq > 0.0001) {
+        const bd = Math.sqrt(bdSq);
+        const nx = bdx / bd;
+        const nz = bdz / bd;
+        const kickPower = runner.diveTimer > 0 ? 15.5 : 9.2;
+        ball.vel.x = nx * kickPower + runner.vel.x * 0.6;
+        ball.vel.z = nz * kickPower + runner.vel.z * 0.6;
+        ball.vel.y = Math.max(ball.vel.y, runner.diveTimer > 0 ? 7.2 : 4.6);
+        ball.pos.x = runner.pos.x + nx * (hitDist + 0.05);
+        ball.pos.z = runner.pos.z + nz * (hitDist + 0.05);
+        if (runner.state.isPlayer) soundEngine.playBounce();
+      }
+
+      // Safe bounce respawn if jumping off the floating island edge
+      if (runner.pos.y < -10) {
+        runner.pos.set((Math.random() - 0.5) * 4, 3.2, 3.2 + (Math.random() - 0.5) * 3);
+        runner.vel.set(0, 0, 0);
+        runner.tumbleTimer = 0;
+        runner.diveTimer = 0;
+        if (runner.state.isPlayer) soundEngine.playBounce();
+      }
+
+      runner.rig.root.position.copy(runner.pos);
+      runner.rig.root.rotation.y = runner.yaw;
+      animateCharacterRig(
+        runner.rig,
+        Math.hypot(runner.vel.x, runner.vel.z),
+        runner.grounded,
+        runner.diveTimer,
+        runner.tumbleTimer,
+        false,
+        this.elapsed,
+        dt
+      );
+    }
+
+    // Soft runner-to-runner bumping in the waiting plaza
+    for (let i = 0; i < this.runners.length; i++) {
+      const a = this.runners[i];
+      for (let j = i + 1; j < this.runners.length; j++) {
+        const b = this.runners[j];
+        if (Math.abs(a.pos.y - b.pos.y) > 1.3) continue;
+        const dx = b.pos.x - a.pos.x;
+        const dz = b.pos.z - a.pos.z;
+        const dSq = dx * dx + dz * dz;
+        const minDist = 0.96;
+        if (dSq > 0.0001 && dSq < minDist * minDist) {
+          const dist = Math.sqrt(dSq);
+          const overlap = (minDist - dist) * 0.5;
+          const nx = dx / dist;
+          const nz = dz / dist;
+          if (!a.state.isRemote) {
+            a.pos.x -= nx * overlap;
+            a.pos.z -= nz * overlap;
+          }
+          if (!b.state.isRemote) {
+            b.pos.x += nx * overlap;
+            b.pos.z += nz * overlap;
+          }
+        }
+      }
+    }
+
+    // Step Giant Beach Ball physics
+    ball.vel.y -= 21 * dt;
+    ball.pos.addScaledVector(ball.vel, dt);
+    if (ball.pos.y < ball.radius) {
+      ball.pos.y = ball.radius;
+      if (Math.abs(ball.vel.y) > 1.4) {
+        ball.vel.y = -ball.vel.y * 0.65;
+      } else {
+        ball.vel.y = 0;
+      }
+      ball.vel.x *= Math.max(0, 1 - 1.35 * dt);
+      ball.vel.z *= Math.max(0, 1 - 1.35 * dt);
+    }
+    const maxBallExtent = 19.2;
+    if (ball.pos.x > maxBallExtent) {
+      ball.pos.x = maxBallExtent;
+      ball.vel.x = -Math.abs(ball.vel.x) * 0.78;
+    } else if (ball.pos.x < -maxBallExtent) {
+      ball.pos.x = -maxBallExtent;
+      ball.vel.x = Math.abs(ball.vel.x) * 0.78;
+    }
+    if (ball.pos.z > maxBallExtent) {
+      ball.pos.z = maxBallExtent;
+      ball.vel.z = -Math.abs(ball.vel.z) * 0.78;
+    } else if (ball.pos.z < -maxBallExtent) {
+      ball.pos.z = -maxBallExtent;
+      ball.vel.z = Math.abs(ball.vel.z) * 0.78;
+    }
+    ball.mesh.position.copy(ball.pos);
+    ball.mesh.rotation.x += (ball.vel.z / ball.radius) * dt;
+    ball.mesh.rotation.z -= (ball.vel.x / ball.radius) * dt;
+
+    // Broadcast local player movement live in waiting room!
+    const player = this.runners.find((r) => r.state.isPlayer);
+    if (this.lobbyMyClientId && player) {
+      this.motionEmitTimer += dt;
+      if (this.motionEmitTimer >= 0.12) {
+        this.motionEmitTimer = 0;
+        this.callbacks.onLocalMotion?.({
+          x: player.pos.x,
+          y: player.pos.y,
+          z: player.pos.z,
+          yaw: player.yaw,
+          vx: player.vel.x,
+          vz: player.vel.z,
+          grounded: player.grounded,
+          diving: player.diveTimer > 0,
+          tumbling: player.tumbleTimer > 0,
+          finished: false,
+          eliminated: false,
+          roundScore: 0,
+          finishTimeMs: null,
+        });
+      }
+    }
+
+    // Update shadow frustum & camera
+    if (player) {
+      this.keyLight.position.set(player.pos.x + 24, player.pos.y + 42, player.pos.z + 24);
+      this.keyLight.target.position.copy(player.pos);
+
+      if (this.wardrobePreviewActive) {
+        // Front close-up portrait camera for wardrobe dressing room
+        player.yaw = Math.sin(this.elapsed * 0.7) * 0.35;
+        player.rig.root.rotation.y = player.yaw;
+        _camTargetPos.set(player.pos.x, player.pos.y + 2.0, player.pos.z + 4.9);
+        _camLookTarget.set(player.pos.x + 0.65, player.pos.y + 1.05, player.pos.z);
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camTargetPos.x, 7, dt);
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camTargetPos.y, 7, dt);
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camTargetPos.z, 7, dt);
+        this.camera.lookAt(_camLookTarget);
+      } else {
+        const sinY = Math.sin(this.camYaw);
+        const cosY = Math.cos(this.camYaw);
+        const dist = 11.4;
+        const height = 5.6;
+        _camTargetPos.set(
+          player.pos.x + sinY * dist,
+          player.pos.y + height,
+          player.pos.z + cosY * dist
+        );
+        _camLookTarget.set(
+          player.pos.x - sinY * 2.5,
+          player.pos.y + 1.5,
+          player.pos.z - cosY * 2.5
+        );
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camTargetPos.x, 7.5, dt);
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camTargetPos.y, 6.5, dt);
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camTargetPos.z, 7.5, dt);
+        this.camera.lookAt(_camLookTarget);
+      }
+    }
   }
 
   private updatePodium(dt: number): void {
@@ -2487,6 +2956,7 @@ export class TumbleGameEngine {
     dom.removeEventListener('webglcontextlost', this.handleContextLost);
     dom.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
+    soundEngine.setBgmTrack('none');
     this.clearActiveWorld();
     this.renderer.dispose();
     if (dom.parentElement) {

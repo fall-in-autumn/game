@@ -1,5 +1,13 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, User } from 'firebase/auth';
+import {
+  getAuth,
+  getRedirectResult,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  User,
+} from 'firebase/auth';
 import {
   collection,
   doc,
@@ -30,6 +38,7 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export enum OperationType {
   CREATE = 'create',
@@ -127,9 +136,65 @@ export function sanitizeAppearance(input: Partial<CharacterAppearance>): Charact
   };
 }
 
-export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+export async function consumePendingRedirectLogin(): Promise<User | null> {
+  try {
+    const result = await getRedirectResult(auth);
+    return result?.user ?? null;
+  } catch (err) {
+    console.error('Redirect login check failed:', err);
+    return null;
+  }
+}
+
+export function formatAuthError(err: unknown): string | null {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return null;
+  }
+  if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    return `현재 주소(${host})가 Firebase 승인 도메인에 없습니다. Firebase 콘솔 → Authentication → Settings → 승인된 도메인에 '${host}'을 추가해 주세요.`;
+  }
+  if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
+    return '브라우저에서 로그인 팝업이 차단되었습니다. 주소창의 팝업 차단을 해제한 뒤 다시 시도해 주세요.';
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return 'Firebase 콘솔에서 Google 로그인 기능이 켜져 있지 않습니다. Authentication → Sign-in method에서 Google을 활성화해 주세요.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return '네트워크 연결이 불안정합니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.';
+  }
+  if (code === 'auth/internal-error' || code === 'auth/web-storage-unsupported') {
+    return '브라우저의 타사 쿠키 또는 스토리지가 차단되어 로그인할 수 없습니다. 새 탭에서 열거나 쿠키를 허용해 주세요.';
+  }
+  return `Google 로그인에 실패했습니다${code ? ` (${code})` : ''}. 잠시 후 다시 시도해 주세요.`;
+}
+
+export async function signInWithGoogle(): Promise<User | null> {
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    return result.user;
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    const isTopLevelWindow = typeof window !== 'undefined' && window.self === window.top;
+    // On standalone mobile/desktop sites (Netlify/GitHub Pages), fall back to redirect if popup is blocked
+    if (
+      isTopLevelWindow &&
+      (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return null;
+    }
+    throw err;
+  }
 }
 
 export async function signOutAccount(): Promise<void> {

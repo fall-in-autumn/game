@@ -1,10 +1,14 @@
 import React, { useRef } from 'react';
-import { Eye, LogOut, Video } from 'lucide-react';
+import { Eye, LogOut, Music, Video, Volume2, VolumeX } from 'lucide-react';
 import { HudSnapshot, STAGE_MAP, TEAMS } from '../game/types';
 
 interface GameHudProps {
   hud: HudSnapshot;
   roomCode?: string | null;
+  bgmEnabled?: boolean;
+  muted?: boolean;
+  onToggleBgm?: () => void;
+  onToggleMute?: () => void;
   onExitMatch: () => void;
   onTouchMove: (x: number, z: number) => void;
   onJump: () => void;
@@ -15,6 +19,10 @@ interface GameHudProps {
 export const GameHud: React.FC<GameHudProps> = ({
   hud,
   roomCode,
+  bgmEnabled = true,
+  muted = false,
+  onToggleBgm,
+  onToggleMute,
   onExitMatch,
   onTouchMove,
   onJump,
@@ -149,6 +157,34 @@ export const GameHud: React.FC<GameHudProps> = ({
               </div>
             )}
           </div>
+
+          {onToggleBgm && (
+            <button
+              type="button"
+              onClick={onToggleBgm}
+              title={bgmEnabled ? '배경음악 끄기' : '배경음악 켜기'}
+              aria-label={bgmEnabled ? '배경음악 끄기' : '배경음악 켜기'}
+              className={`hud-panel pointer-events-auto flex h-11 w-11 items-center justify-center rounded-xl transition-colors ${
+                bgmEnabled && !muted
+                  ? 'text-amber-400 hover:text-amber-300'
+                  : 'text-slate-500 hover:text-slate-200'
+              }`}
+            >
+              <Music className="h-4 w-4" />
+            </button>
+          )}
+
+          {onToggleMute && (
+            <button
+              type="button"
+              onClick={onToggleMute}
+              title={muted ? '소리 켜기' : '전체 음소거'}
+              aria-label={muted ? '소리 켜기' : '전체 음소거'}
+              className="hud-panel pointer-events-auto flex h-11 w-11 items-center justify-center rounded-xl text-slate-300 transition-colors hover:text-white"
+            >
+              {muted ? <VolumeX className="h-4 w-4 text-rose-400" /> : <Volume2 className="h-4 w-4" />}
+            </button>
+          )}
 
           <button
             type="button"

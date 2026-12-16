@@ -1304,3 +1304,395 @@ export function buildShowcaseStage(maxAnisotropy = 4): { group: THREE.Group; dis
 
   return { group, dispose };
 }
+
+export interface LobbyPlazaBuildResult {
+  group: THREE.Group;
+  platforms: PlatformCollider[];
+  turntables: TurntableCollider[];
+  bumpers: BumperObstacle[];
+  spawnPoints: THREE.Vector3[];
+  beachBall: {
+    mesh: THREE.Object3D;
+    pos: THREE.Vector3;
+    vel: THREE.Vector3;
+    radius: number;
+  };
+  balloons: {
+    group: THREE.Group;
+    baseY: number;
+    phase: number;
+  }[];
+  peakStar: THREE.Object3D;
+  dispose: () => void;
+}
+
+function createBeachBallTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  const stripes = ['#f43f5e', '#ffffff', '#38bdf8', '#ffffff', '#f59e0b', '#ffffff', '#10b981', '#ffffff'];
+  const stripeW = canvas.width / stripes.length;
+  stripes.forEach((col, idx) => {
+    ctx.fillStyle = col;
+    ctx.fillRect(idx * stripeW, 0, stripeW + 1, canvas.height);
+  });
+  // Top & bottom polar cap accent
+  ctx.fillStyle = '#fde047';
+  ctx.fillRect(0, 0, canvas.width, 28);
+  ctx.fillRect(0, canvas.height - 28, canvas.width, 28);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+  return tex;
+}
+
+function createHotAirBalloon(primaryHex: number, stripeHex: number): THREE.Group {
+  const g = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({
+    color: primaryHex,
+    roughness: 0.45,
+    metalness: 0.05,
+  });
+  const stripeMat = new THREE.MeshStandardMaterial({
+    color: stripeHex,
+    roughness: 0.4,
+    metalness: 0.05,
+  });
+  const basketMat = new THREE.MeshStandardMaterial({
+    color: 0x92400e,
+    roughness: 0.85,
+    metalness: 0.05,
+  });
+
+  const envelope = new THREE.Mesh(new THREE.SphereGeometry(3.2, 18, 14), bodyMat);
+  envelope.scale.set(1, 1.18, 1);
+  envelope.position.y = 3.8;
+  g.add(envelope);
+
+  const belt = new THREE.Mesh(new THREE.TorusGeometry(3.22, 0.32, 8, 24), stripeMat);
+  belt.rotation.x = Math.PI / 2;
+  belt.position.y = 3.8;
+  g.add(belt);
+
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 0.75, 1.2, 12), stripeMat);
+  neck.position.y = 0.4;
+  g.add(neck);
+
+  const basket = new THREE.Mesh(new THREE.BoxGeometry(1.3, 1.1, 1.3), basketMat);
+  basket.position.y = -1.6;
+  g.add(basket);
+
+  return g;
+}
+
+/**
+ * Builds the interactive Sky Festival Waiting Plaza (PUBG-style pre-match playground)
+ * with parkour tower, trampoline pads, turntable carousel, pinball bumpers, and kickable beach ball.
+ */
+export function buildLobbyPlazaStage(maxAnisotropy = 4): LobbyPlazaBuildResult {
+  const group = new THREE.Group();
+  const platforms: PlatformCollider[] = [];
+  const turntables: TurntableCollider[] = [];
+  const bumpers: BumperObstacle[] = [];
+  const spawnPoints: THREE.Vector3[] = [];
+  const balloons: { group: THREE.Group; baseY: number; phase: number }[] = [];
+
+  const plazaTex = createTrackSurfaceTexture('#f8fafc', '#cbd5e1', 'grid', maxAnisotropy);
+  plazaTex.repeat.set(10, 10);
+
+  const addPlazaBox = (
+    id: string,
+    x: number,
+    yTop: number,
+    z: number,
+    w: number,
+    h: number,
+    d: number,
+    colorHex: number,
+    opts: {
+      tex?: THREE.CanvasTexture;
+      bouncy?: boolean;
+      bounceVelocity?: number;
+      rimColor?: number;
+    } = {}
+  ) => {
+    const yCenter = yTop - h / 2;
+    const mat = new THREE.MeshStandardMaterial({
+      color: opts.tex ? 0xffffff : colorHex,
+      map: opts.tex,
+      roughness: opts.bouncy ? 0.25 : 0.55,
+      metalness: 0.06,
+    });
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    mesh.receiveShadow = true;
+    mesh.castShadow = true;
+
+    const container = new THREE.Group();
+    container.position.set(x, yCenter, z);
+    container.add(mesh);
+
+    if (opts.rimColor !== undefined) {
+      const rimMat = new THREE.MeshStandardMaterial({
+        color: opts.rimColor,
+        roughness: 0.35,
+        metalness: 0.18,
+      });
+      const borderT = 0.5;
+      const borderH = h + 0.22;
+      const north = new THREE.Mesh(new THREE.BoxGeometry(w + borderT * 2, borderH, borderT), rimMat);
+      north.position.set(0, 0.06, -d / 2 - borderT / 2);
+      const south = new THREE.Mesh(new THREE.BoxGeometry(w + borderT * 2, borderH, borderT), rimMat);
+      south.position.set(0, 0.06, d / 2 + borderT / 2);
+      const west = new THREE.Mesh(new THREE.BoxGeometry(borderT, borderH, d), rimMat);
+      west.position.set(-w / 2 - borderT / 2, 0.06, 0);
+      const east = new THREE.Mesh(new THREE.BoxGeometry(borderT, borderH, d), rimMat);
+      east.position.set(w / 2 + borderT / 2, 0.06, 0);
+      container.add(north, south, west, east);
+    }
+
+    group.add(container);
+    platforms.push({
+      id,
+      x,
+      y: yCenter,
+      z,
+      w,
+      h,
+      d,
+      baseX: x,
+      baseY: yCenter,
+      baseZ: z,
+      bouncy: opts.bouncy,
+      bounceVelocity: opts.bounceVelocity,
+      mesh: container,
+    });
+  };
+
+  // Main spacious Sky Festival Island (42 x 42)
+  addPlazaBox('plaza_main', 0, 0, 0, 42, 2.2, 42, 0xf8fafc, {
+    tex: plazaTex,
+    rimColor: 0x0ea5e9,
+  });
+
+  // Under-island tapered floating base for stylized sky-island silhouette
+  const islandUnderside = new THREE.Mesh(
+    new THREE.CylinderGeometry(20, 9, 7.5, 8),
+    new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.65, metalness: 0.08 })
+  );
+  islandUnderside.position.y = -5.8;
+  islandUnderside.rotation.y = Math.PI / 8;
+  group.add(islandUnderside);
+
+  // Center Gathering Ring decal on the plaza floor
+  const centerRing = new THREE.Mesh(
+    new THREE.RingGeometry(4.6, 5.25, 42),
+    new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.22,
+      roughness: 0.3,
+      side: THREE.DoubleSide,
+    })
+  );
+  centerRing.rotation.x = -Math.PI / 2;
+  centerRing.position.set(0, 0.03, 0);
+  group.add(centerRing);
+
+  const centerDisc = new THREE.Mesh(
+    new THREE.CircleGeometry(4.55, 36),
+    new THREE.MeshStandardMaterial({
+      color: 0xe0f2fe,
+      roughness: 0.5,
+      metalness: 0.05,
+    })
+  );
+  centerDisc.rotation.x = -Math.PI / 2;
+  centerDisc.position.set(0, 0.02, 0);
+  group.add(centerDisc);
+
+  // Grand Sky Festival Archway on the North side (-Z)
+  const arch = createArchway(18, 9.2, 0xf59e0b, false, maxAnisotropy);
+  arch.position.set(0, 0, -17.5);
+  group.add(arch);
+
+  // Decorative corner festival poles + glowing lantern spheres
+  const cornerColors = [0xf43f5e, 0x38bdf8, 0x10b981, 0xf59e0b];
+  const cornerCoords: [number, number][] = [
+    [-19.5, -19.5],
+    [19.5, -19.5],
+    [-19.5, 19.5],
+    [19.5, 19.5],
+  ];
+  cornerCoords.forEach(([cx, cz], idx) => {
+    const pole = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.28, 0.36, 5.6, 10),
+      new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.4 })
+    );
+    pole.position.set(cx, 2.8, cz);
+    pole.castShadow = true;
+    const lamp = new THREE.Mesh(
+      new THREE.SphereGeometry(0.75, 14, 12),
+      new THREE.MeshStandardMaterial({
+        color: cornerColors[idx],
+        emissive: cornerColors[idx],
+        emissiveIntensity: 0.35,
+        roughness: 0.22,
+      })
+    );
+    lamp.position.set(cx, 6.0, cz);
+    group.add(pole, lamp);
+  });
+
+  // ZONE 1 (NW): 4-Step Mini Parkour Tower + Spinning Golden Star
+  addPlazaBox('parkour_1', -12.5, 1.35, -3.5, 4.4, 1.35, 4.4, 0x38bdf8);
+  addPlazaBox('parkour_2', -14.5, 2.7, -8.2, 4.2, 2.7, 4.2, 0x10b981);
+  addPlazaBox('parkour_3', -10.5, 4.05, -11.5, 4.2, 4.05, 4.2, 0xf59e0b);
+  addPlazaBox('parkour_4', -14.5, 5.4, -14.8, 4.8, 5.4, 4.8, 0xf43f5e);
+
+  const peakStar = new THREE.Mesh(
+    new THREE.OctahedronGeometry(1.15, 0),
+    new THREE.MeshStandardMaterial({
+      color: 0xfbbf24,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.42,
+      roughness: 0.16,
+      metalness: 0.85,
+    })
+  );
+  peakStar.position.set(-14.5, 7.2, -14.8);
+  peakStar.castShadow = true;
+  group.add(peakStar);
+
+  // ZONE 2 (NE): 2 Super Trampoline Bounce Pads + Sky Lookout Deck
+  addPlazaBox('trampoline_1', 11.5, 0.45, -7.5, 5.2, 0.45, 5.2, 0xf43f5e, {
+    bouncy: true,
+    bounceVelocity: 17.5,
+  });
+  addPlazaBox('trampoline_2', 15.2, 0.45, -12.5, 5.2, 0.45, 5.2, 0xec4899, {
+    bouncy: true,
+    bounceVelocity: 18.5,
+  });
+  addPlazaBox('sky_lookout', 10.5, 4.2, -14.8, 5.6, 1.0, 5.2, 0xa855f7);
+
+  // ZONE 3 (SW): Spinning Turntable Carousel
+  const carouselX = -11.5;
+  const carouselZ = 10.0;
+  const carouselRad = 5.8;
+  const carouselGroup = new THREE.Group();
+  carouselGroup.position.set(carouselX, 0.08, carouselZ);
+  const carouselCyl = new THREE.Mesh(
+    new THREE.CylinderGeometry(carouselRad, carouselRad * 1.03, 0.36, 30),
+    new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.4, metalness: 0.1 })
+  );
+  carouselCyl.receiveShadow = true;
+  carouselGroup.add(carouselCyl);
+  const spokeMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.32 });
+  for (let s = 0; s < 4; s++) {
+    const spoke = new THREE.Mesh(new THREE.BoxGeometry(carouselRad * 1.88, 0.08, 0.5), spokeMat);
+    spoke.position.y = 0.2;
+    spoke.rotation.y = (s * Math.PI) / 4;
+    carouselGroup.add(spoke);
+  }
+  group.add(carouselGroup);
+  turntables.push({
+    x: carouselX,
+    y: 0.26,
+    z: carouselZ,
+    radius: carouselRad,
+    h: 0.36,
+    omega: 1.05,
+    angle: 0,
+    mesh: carouselGroup,
+  });
+
+  // ZONE 4 (SE): Playful Pinball Bumper Cluster
+  const bumperSpecs: [number, number, number][] = [
+    [9.5, 7.5, 0xf59e0b],
+    [14.2, 7.5, 0x38bdf8],
+    [9.5, 12.5, 0xf43f5e],
+    [14.2, 12.5, 0x8b5cf6],
+  ];
+  bumperSpecs.forEach(([bx, bz, col]) => {
+    const bm = createBumperMesh(1.3, 2.2, col);
+    bm.position.set(bx, 0, bz);
+    group.add(bm);
+    bumpers.push({
+      x: bx,
+      y: 0,
+      z: bz,
+      radius: 1.35,
+      height: 2.2,
+      impulse: 13.5,
+      pulseTimer: 0,
+      mesh: bm,
+    });
+  });
+
+  // Giant Kickable Beach Ball in the center-front plaza
+  const ballRadius = 1.35;
+  const ballTex = createBeachBallTexture(maxAnisotropy);
+  const ballMesh = new THREE.Mesh(
+    new THREE.SphereGeometry(ballRadius, 24, 18),
+    new THREE.MeshStandardMaterial({ map: ballTex, roughness: 0.28, metalness: 0.05 })
+  );
+  ballMesh.position.set(0, ballRadius, -4.5);
+  ballMesh.castShadow = true;
+  ballMesh.receiveShadow = true;
+  group.add(ballMesh);
+
+  // Floating Hot-Air Balloons surrounding the Sky Festival Island
+  const balloonConfigs: [number, number, number, number, number][] = [
+    [-34, 15, -26, 0xf43f5e, 0xfef08a],
+    [35, 19, -20, 0x38bdf8, 0xffffff],
+    [-38, 12, 18, 0xf59e0b, 0xfecdd3],
+    [36, 14, 22, 0x10b981, 0xfef08a],
+    [-12, 24, -44, 0x8b5cf6, 0xe0f2fe],
+    [18, 22, -46, 0xf97316, 0xffffff],
+  ];
+  balloonConfigs.forEach(([bx, by, bz, primary, stripe], idx) => {
+    const bGroup = createHotAirBalloon(primary, stripe);
+    bGroup.position.set(bx, by, bz);
+    group.add(bGroup);
+    balloons.push({ group: bGroup, baseY: by, phase: idx * 1.15 });
+  });
+
+  addArenaBackdrop(group, -6, 0.95);
+
+  // 20 comfortable plaza spawn points around center court
+  spawnPoints.push(new THREE.Vector3(0, 0.15, 3.2));
+  for (let i = 1; i < 20; i++) {
+    const ring = i <= 8 ? 6.4 : 9.8;
+    const angle = ((i - 1) / (i <= 8 ? 8 : 11)) * Math.PI * 2 + (i > 8 ? 0.25 : 0);
+    spawnPoints.push(new THREE.Vector3(Math.cos(angle) * ring, 0.15, Math.sin(angle) * ring + 1.0));
+  }
+
+  const dispose = () => {
+    group.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry.dispose();
+        if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+        else obj.material.dispose();
+      }
+    });
+  };
+
+  return {
+    group,
+    platforms,
+    turntables,
+    bumpers,
+    spawnPoints,
+    beachBall: {
+      mesh: ballMesh,
+      pos: new THREE.Vector3(0, ballRadius, -4.5),
+      vel: new THREE.Vector3(0, 0, 0),
+      radius: ballRadius,
+    },
+    balloons,
+    peakStar,
+    dispose,
+  };
+}
+
