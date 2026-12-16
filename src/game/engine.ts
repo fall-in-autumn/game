@@ -1,0 +1,2155 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { soundEngine } from './audio';
+import { animateCharacterRig, buildCharacterRig, CharacterRig } from './characters';
+import { RemoteRunnerMotion, RoomSnapshot } from './roomTypes';
+import { buildShowcaseStage, buildStage, StageBuildResult } from './stages';
+import {
+  BOT_NAMES,
+  buildPlaylist,
+  CharacterAppearance,
+  COLOR_SWATCHES,
+  GamePhase,
+  HatType,
+  HudSnapshot,
+  MatchConfig,
+  ParticipantState,
+  PatternType,
+  RoundSummary,
+  STAGE_MAP,
+  StageId,
+  TEAMS,
+  TeamStanding,
+  VisorStyle,
+} from './types';
+
+interface RunnerEntity {
+  state: ParticipantState;
+  rig: CharacterRig;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  yaw: number;
+  grounded: boolean;
+  coyoteTimer: number;
+  jumpBufferTimer: number;
+  diveTimer: number;
+  diveCooldown: number;
+  tumbleTimer: number;
+  checkpointIdx: number;
+  // Remote multiplayer interpolation target
+  remoteTargetPos?: THREE.Vector3;
+  remoteTargetYaw?: number;
+  // AI personality
+  aiSkill: number;
+  aiLaneOffset: number;
+  aiDecisionTimer: number;
+  aiTargetX: number;
+  aiTargetZ: number;
+  aiJumpCooldown: number;
+}
+
+interface ConfettiPiece {
+  mesh: THREE.Mesh;
+  vel: THREE.Vector3;
+  rotSpeed: THREE.Vector3;
+}
+
+export interface EngineCallbacks {
+  onHudUpdate: (snapshot: HudSnapshot) => void;
+  onRoundComplete: (summary: RoundSummary) => void;
+  onMatchComplete: (summary: RoundSummary) => void;
+  onPhaseChange: (phase: GamePhase) => void;
+  onLocalMotion?: (motion: Omit<RemoteRunnerMotion, 'clientId'>) => void;
+  onWebglContextLost?: () => void;
+}
+
+// Reusable scratch vectors to avoid per-frame GC allocations
+const _camTargetPos = new THREE.Vector3();
+const _camLookTarget = new THREE.Vector3();
+const _moveDir = new THREE.Vector3();
+const _dummy = new THREE.Object3D();
+const _whiteColor = new THREE.Color(0xffffff);
+const _warnColor = new THREE.Color(0xfef08a);
+
+function detectSoftwareGl(): boolean {
+  try {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+function randomBotAppearance(seed: number): CharacterAppearance {
+  const patterns: PatternType[] = ['solid', 'twotone', 'stripe', 'star'];
+  const visors: VisorStyle[] = ['classic', 'happy', 'cool', 'wink'];
+  const hats: HatType[] = ['none', 'none', 'cap', 'antenna', 'halo', 'horns', 'crown'];
+  return {
+    bodyColor: COLOR_SWATCHES[seed % COLOR_SWATCHES.length].hex,
+    pattern: patterns[seed % patterns.length],
+    patternColor: COLOR_SWATCHES[(seed + 3) % COLOR_SWATCHES.length].hex,
+    visorStyle: visors[seed % visors.length],
+    hatType: hats[seed % hats.length],
+  };
+}
+
+export class TumbleGameEngine {
+  private container: HTMLElement;
+  private callbacks: EngineCallbacks;
+  private isSoftwareGl: boolean;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private keyLight: THREE.DirectionalLight;
+  private maxAnisotropy: number;
+
+  private frameId = 0;
+  private disposed = false;
+  private lastTimeMs = 0;
+  private elapsed = 0;
+  private hudSyncTimer = 0;
+
+  // Stage & showcase containers
+  private activeStage: StageBuildResult | null = null;
+  private showcaseStage: { group: THREE.Group; dispose: () => void } | null = null;
+  private runnersGroup = new THREE.Group();
+  private fxGroup = new THREE.Group();
+  private confetti: ConfettiPiece[] = [];
+
+  // Lobby showcase rigs
+  private lobbyHeroRig: CharacterRig | null = null;
+  private lobbyBuddyRigs: { rig: CharacterRig; baseX: number; baseZ: number; phase: number }[] = [];
+
+  // Tournament & round state
+  private phase: GamePhase = 'lobby';
+  private config: MatchConfig | null = null;
+  private playlist: StageId[] = [];
+  private currentRoundIdx = 0;
+  private participants: ParticipantState[] = [];
+  private runners: RunnerEntity[] = [];
+  private eliminatedTeams = new Set<number>();
+
+  // Classroom multiplayer & spectator state
+  private isClassroomRoom = false;
+  private isSpectator = false;
+  private spectateTargetId = 'overview';
+  private motionEmitTimer = 0;
+
+  private playerAppearance: CharacterAppearance;
+  private playerDisplayName = '플레이어';
+
+  // Round timers & counters
+  private phaseTimer = 0;
+  private roundTimeLeft = 60;
+  private roundElapsed = 0;
+  private lastCountdownBeep = 4;
+  private qualifyQuota = 10;
+  private qualifiedCount = 0;
+  private statusBanner: string | null = null;
+  private statusBannerTimer = 0;
+  private roundBestRaceMs: number | null = null;
+
+  // Camera state
+  private camYaw = 0;
+  private camPitch = 0.34;
+  private isDraggingCamera = false;
+  private lastPointerX = 0;
+
+  // Input state
+  private keys = new Set<string>();
+  private touchMoveX = 0;
+  private touchMoveZ = 0;
+
+  constructor(
+    container: HTMLElement,
+    initialAppearance: CharacterAppearance,
+    displayName: string,
+    callbacks: EngineCallbacks
+  ) {
+    this.container = container;
+    this.playerAppearance = { ...initialAppearance };
+    this.playerDisplayName = displayName;
+    this.callbacks = callbacks;
+    this.isSoftwareGl = detectSoftwareGl();
+
+    // Renderer
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.maxAnisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    container.appendChild(this.renderer.domElement);
+
+    // Scene + PBR Studio Environment
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x7dd3fc);
+    this.scene.fog = new THREE.Fog(0xbae6fd, 55, 190);
+
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+
+    // Camera
+    const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
+    this.camera = new THREE.PerspectiveCamera(56, aspect, 0.1, 320);
+    this.camera.position.set(0, 4.5, 10);
+
+    // Balanced Warm Key + Cool Hemisphere Fill + Rim Light
+    const hemi = new THREE.HemisphereLight(0xe0f2fe, 0x94a3b8, 0.85);
+    hemi.position.set(0, 60, 0);
+    this.scene.add(hemi);
+
+    this.keyLight = new THREE.DirectionalLight(0xfffbeb, 1.45);
+    this.keyLight.position.set(28, 52, 26);
+    this.keyLight.castShadow = !this.isSoftwareGl;
+    this.keyLight.shadow.mapSize.set(1024, 1024);
+    const d = 42;
+    this.keyLight.shadow.camera.left = -d;
+    this.keyLight.shadow.camera.right = d;
+    this.keyLight.shadow.camera.top = d;
+    this.keyLight.shadow.camera.bottom = -d;
+    this.keyLight.shadow.camera.near = 5;
+    this.keyLight.shadow.camera.far = 140;
+    this.keyLight.shadow.bias = -0.0005;
+    this.keyLight.shadow.normalBias = 0.025;
+    this.scene.add(this.keyLight);
+    this.scene.add(this.keyLight.target);
+
+    const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.55);
+    rimLight.position.set(-24, 18, -32);
+    this.scene.add(rimLight);
+
+    this.scene.add(this.runnersGroup);
+    this.scene.add(this.fxGroup);
+
+    this.setupListeners();
+    this.enterLobby();
+
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    this.lastTimeMs = performance.now();
+    this.scheduleNextTick();
+  }
+
+  private setupListeners(): void {
+    window.addEventListener('resize', this.handleResize);
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+
+    const dom = this.renderer.domElement;
+    dom.addEventListener('pointerdown', this.handlePointerDown);
+    window.addEventListener('pointermove', this.handlePointerMove);
+    window.addEventListener('pointerup', this.handlePointerUp);
+    dom.addEventListener('webglcontextlost', this.handleContextLost);
+    dom.addEventListener('webglcontextrestored', this.handleContextRestored);
+  }
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.callbacks.onWebglContextLost?.();
+  };
+
+  private handleContextRestored = (): void => {
+    this.renderer.setSize(
+      this.container.clientWidth || window.innerWidth,
+      this.container.clientHeight || window.innerHeight
+    );
+  };
+
+  private handleResize = (): void => {
+    if (this.disposed) return;
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+  };
+
+  private handleKeyDown = (e: KeyboardEvent): void => {
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    const code = e.code;
+    this.keys.add(code);
+    if (this.phase === 'playing') {
+      if (code === 'Space') {
+        e.preventDefault();
+        this.triggerPlayerJump();
+      } else if (code === 'ShiftLeft' || code === 'ShiftRight' || code === 'KeyF') {
+        this.triggerPlayerDive();
+      }
+    }
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    this.keys.delete(e.code);
+  };
+
+  private handlePointerDown = (e: PointerEvent): void => {
+    soundEngine.unlock();
+    this.isDraggingCamera = true;
+    this.lastPointerX = e.clientX;
+  };
+
+  private handlePointerMove = (e: PointerEvent): void => {
+    if (!this.isDraggingCamera) return;
+    const dx = e.clientX - this.lastPointerX;
+    this.lastPointerX = e.clientX;
+    this.camYaw -= dx * 0.0055;
+  };
+
+  private handlePointerUp = (): void => {
+    this.isDraggingCamera = false;
+  };
+
+  public setTouchInput(x: number, z: number): void {
+    this.touchMoveX = x;
+    this.touchMoveZ = z;
+  }
+
+  public triggerPlayerJump(): void {
+    const player = this.runners.find((r) => r.state.isPlayer);
+    if (player && this.phase === 'playing' && !player.state.eliminated && !player.state.finished) {
+      player.jumpBufferTimer = 0.14;
+    }
+  }
+
+  public triggerPlayerDive(): void {
+    const player = this.runners.find((r) => r.state.isPlayer);
+    if (
+      player &&
+      this.phase === 'playing' &&
+      !player.state.eliminated &&
+      !player.state.finished &&
+      player.diveCooldown <= 0 &&
+      player.tumbleTimer <= 0
+    ) {
+      this.performDive(player);
+    }
+  }
+
+  public updatePlayerProfile(appearance: CharacterAppearance, displayName: string): void {
+    this.playerAppearance = { ...appearance };
+    this.playerDisplayName = displayName || '플레이어';
+    if (this.phase === 'lobby') {
+      this.rebuildLobbyHero();
+    }
+  }
+
+  private clearActiveWorld(): void {
+    if (this.activeStage) {
+      this.scene.remove(this.activeStage.group);
+      this.activeStage.dispose();
+      this.activeStage = null;
+    }
+    if (this.showcaseStage) {
+      this.scene.remove(this.showcaseStage.group);
+      this.showcaseStage.dispose();
+      this.showcaseStage = null;
+    }
+    while (this.runnersGroup.children.length > 0) {
+      this.runnersGroup.remove(this.runnersGroup.children[0]);
+    }
+    while (this.fxGroup.children.length > 0) {
+      this.fxGroup.remove(this.fxGroup.children[0]);
+    }
+    this.confetti = [];
+    this.runners = [];
+    this.lobbyHeroRig = null;
+    this.lobbyBuddyRigs = [];
+  }
+
+  public enterLobby(): void {
+    this.clearActiveWorld();
+    this.isClassroomRoom = false;
+    this.isSpectator = false;
+    this.spectateTargetId = 'overview';
+    this.phase = 'lobby';
+    this.callbacks.onPhaseChange('lobby');
+    this.scene.background = new THREE.Color(0x7dd3fc);
+    this.scene.fog = new THREE.Fog(0xbae6fd, 45, 160);
+
+    this.showcaseStage = buildShowcaseStage(this.maxAnisotropy);
+    this.scene.add(this.showcaseStage.group);
+
+    this.rebuildLobbyHero();
+
+    // Add 5 friendly AI buddies bouncing in the lobby background
+    const buddySpots: [number, number][] = [
+      [-4.6, -2.5],
+      [4.6, -2.5],
+      [-2.9, -3.5],
+      [2.9, -3.5],
+      [0, -3.5],
+    ];
+    buddySpots.forEach(([bx, bz], i) => {
+      const rig = buildCharacterRig(randomBotAppearance(i + 2), {
+        maxAnisotropy: this.maxAnisotropy,
+        castShadow: !this.isSoftwareGl,
+      });
+      const py = i === 4 ? 1.5 : i === 2 ? 0.95 : i === 3 ? 0.6 : 0;
+      rig.root.position.set(bx, py, bz);
+      rig.root.rotation.y = Math.atan2(-bx, 6 - bz) * 0.4;
+      this.runnersGroup.add(rig.root);
+      this.lobbyBuddyRigs.push({ rig, baseX: bx, baseZ: bz, phase: i * 1.1 });
+    });
+
+    this.camera.position.set(0, 3.6, 8.8);
+    this.camera.lookAt(0, 1.3, -1);
+    this.emitHud();
+  }
+
+  private rebuildLobbyHero(): void {
+    if (this.lobbyHeroRig) {
+      this.runnersGroup.remove(this.lobbyHeroRig.root);
+    }
+    this.lobbyHeroRig = buildCharacterRig(this.playerAppearance, {
+      isPlayer: false,
+      maxAnisotropy: this.maxAnisotropy,
+      castShadow: !this.isSoftwareGl,
+    });
+    this.lobbyHeroRig.root.position.set(0, 0, 1.4);
+    this.lobbyHeroRig.root.scale.setScalar(1.22);
+    this.runnersGroup.add(this.lobbyHeroRig.root);
+  }
+
+  public startTournament(config: MatchConfig): void {
+    soundEngine.unlock();
+    this.isClassroomRoom = false;
+    this.isSpectator = false;
+    this.spectateTargetId = 'overview';
+    this.config = { ...config, selectedStages: [...config.selectedStages] };
+    this.playlist = buildPlaylist(this.config);
+    this.currentRoundIdx = 0;
+    this.eliminatedTeams.clear();
+
+    // Create 16 participants (Player + 15 Bots)
+    const totalCount = 16;
+    const shuffledNames = [...BOT_NAMES].sort(() => Math.random() - 0.5);
+    this.participants = [];
+
+    for (let i = 0; i < totalCount; i++) {
+      const isPlayer = i === 0;
+      const teamId =
+        this.config.mode === 'team_cumulative' ? i % this.config.teamCount : null;
+      this.participants.push({
+        id: isPlayer ? 'player' : `bot_${i}`,
+        name: isPlayer ? this.playerDisplayName : shuffledNames[i - 1] || `봇 ${i}`,
+        isPlayer,
+        isRemote: false,
+        teamId,
+        appearance: isPlayer ? { ...this.playerAppearance } : randomBotAppearance(i + Math.floor(Math.random() * 5)),
+        eliminated: false,
+        cumulativeScore: 0,
+        roundScore: 0,
+        finished: false,
+        finishTimeMs: null,
+        survivedSec: 0,
+        ringsCollected: 0,
+        grabbedCrown: false,
+        roundRank: i + 1,
+      });
+    }
+
+    this.startRound(0);
+  }
+
+  public startRoomTournament(room: RoomSnapshot, myClientId: string): void {
+    soundEngine.unlock();
+    this.isClassroomRoom = true;
+    const myMember = room.members.find((m) => m.clientId === myClientId);
+    this.isSpectator = Boolean(
+      myMember && myMember.role === 'teacher' && room.settings.teacherMode === 'spectator'
+    );
+    this.spectateTargetId = 'overview';
+    this.config = {
+      mode: room.settings.mode,
+      roundCount: room.settings.roundCount,
+      stagePickMode: room.settings.stagePickMode,
+      selectedStages: [...room.settings.selectedStages],
+      teamCount: room.settings.teamCount,
+      teamElimination: room.settings.teamElimination,
+    };
+    this.playlist = room.playlist.length > 0 ? [...room.playlist] : buildPlaylist(this.config);
+    this.currentRoundIdx = room.currentRoundIdx;
+    this.eliminatedTeams.clear();
+    this.participants = [];
+
+    const activeHumans = room.members.filter(
+      (m) => m.role === 'student' || room.settings.teacherMode === 'player'
+    );
+
+    activeHumans.forEach((m, idx) => {
+      const isLocal = !this.isSpectator && m.clientId === myClientId;
+      const teamId =
+        this.config!.mode === 'team_cumulative'
+          ? m.teamId !== null
+            ? m.teamId % this.config!.teamCount
+            : idx % this.config!.teamCount
+          : null;
+      this.participants.push({
+        id: m.clientId,
+        name: m.nickname,
+        isPlayer: isLocal,
+        isRemote: !isLocal,
+        teamId,
+        appearance: { ...m.appearance },
+        eliminated: false,
+        cumulativeScore: 0,
+        roundScore: 0,
+        finished: false,
+        finishTimeMs: null,
+        survivedSec: 0,
+        ringsCollected: 0,
+        grabbedCrown: false,
+        roundRank: idx + 1,
+      });
+    });
+
+    // Add AI bots if enabled, or add demo bots if Teacher started solo in spectator mode with 0 students
+    const desiredTotal = room.settings.fillWithBots
+      ? Math.max(activeHumans.length, 16)
+      : activeHumans.length === 0
+      ? 6
+      : activeHumans.length;
+
+    const botCount = Math.max(0, desiredTotal - this.participants.length);
+    for (let b = 0; b < botCount; b++) {
+      const idx = this.participants.length;
+      const seed = (room.matchSeed + b * 7) % BOT_NAMES.length;
+      const teamId =
+        this.config.mode === 'team_cumulative' ? idx % this.config.teamCount : null;
+      this.participants.push({
+        id: `bot_${b + 1}`,
+        name: BOT_NAMES[seed] || `봇 ${b + 1}`,
+        isPlayer: false,
+        isRemote: false,
+        teamId,
+        appearance: randomBotAppearance(room.matchSeed + b + 3),
+        eliminated: false,
+        cumulativeScore: 0,
+        roundScore: 0,
+        finished: false,
+        finishTimeMs: null,
+        survivedSec: 0,
+        ringsCollected: 0,
+        grabbedCrown: false,
+        roundRank: idx + 1,
+      });
+    }
+
+    this.startRound(room.currentRoundIdx);
+  }
+
+  public syncRoundFromRoom(roundIdx: number): void {
+    if (!this.config) return;
+    if (roundIdx >= this.playlist.length) {
+      this.enterPodium();
+      return;
+    }
+    this.startRound(roundIdx);
+  }
+
+  public setSpectateTarget(targetId: string): void {
+    this.spectateTargetId = targetId;
+    this.emitHud();
+  }
+
+  public applyRemoteMotions(motions: RemoteRunnerMotion[]): void {
+    if (this.phase !== 'playing' && this.phase !== 'countdown') return;
+    for (const m of motions) {
+      const runner = this.runners.find((r) => r.state.isRemote && r.state.id === m.clientId);
+      if (!runner) continue;
+      if (!runner.remoteTargetPos) {
+        runner.remoteTargetPos = new THREE.Vector3(m.x, m.y, m.z);
+      } else {
+        runner.remoteTargetPos.set(m.x, m.y, m.z);
+      }
+      runner.remoteTargetYaw = m.yaw;
+      runner.vel.set(m.vx, 0, m.vz);
+      runner.grounded = m.grounded;
+      runner.diveTimer = m.diving ? 0.25 : 0;
+      runner.tumbleTimer = m.tumbling ? 0.25 : 0;
+
+      if (m.finished && !runner.state.finished) {
+        runner.state.finished = true;
+        runner.state.finishTimeMs = m.finishTimeMs ?? Math.round(this.roundElapsed * 1000);
+        this.qualifiedCount += 1;
+        runner.state.roundRank = this.qualifiedCount;
+      }
+      if (m.eliminated && !runner.state.eliminated) {
+        runner.state.eliminated = true;
+        runner.rig.root.visible = false;
+      }
+      if (m.roundScore > runner.state.roundScore) {
+        runner.state.roundScore = m.roundScore;
+      }
+    }
+  }
+
+  public startNextRound(): void {
+    if (!this.config) return;
+    if (this.currentRoundIdx + 1 >= this.playlist.length) {
+      this.enterPodium();
+      return;
+    }
+    this.startRound(this.currentRoundIdx + 1);
+  }
+
+  private startRound(roundIdx: number): void {
+    if (!this.config) return;
+    this.clearActiveWorld();
+    this.currentRoundIdx = roundIdx;
+    const stageId = this.playlist[roundIdx];
+    const stageMeta = STAGE_MAP[stageId];
+
+    this.activeStage = buildStage(stageId, this.config.mode, this.maxAnisotropy);
+    this.scene.add(this.activeStage.group);
+    this.scene.background = new THREE.Color(this.activeStage.skyTopHex);
+    this.scene.fog = new THREE.Fog(this.activeStage.skyFogHex, 60, 210);
+
+    // Filter active non-eliminated participants
+    const activeParticipants = this.participants.filter((p) => !p.eliminated);
+    const activeCount = activeParticipants.length;
+    const isFinalRound = roundIdx === this.playlist.length - 1;
+
+    // Reset per-round metrics
+    activeParticipants.forEach((p) => {
+      p.roundScore = 0;
+      p.finished = false;
+      p.finishTimeMs = null;
+      p.survivedSec = 0;
+      p.ringsCollected = 0;
+      p.grabbedCrown = false;
+      p.roundRank = activeCount;
+    });
+
+    // Determine qualification quota for Solo Knockout
+    if (this.config.mode === 'solo_knockout') {
+      if (isFinalRound) {
+        this.qualifyQuota = 1;
+      } else {
+        const remainingRounds = this.playlist.length - roundIdx;
+        const dropFactor = Math.pow(2 / Math.max(2, activeCount), 1 / remainingRounds);
+        const target = Math.round(activeCount * Math.max(0.55, Math.min(0.8, dropFactor + 0.15)));
+        this.qualifyQuota = Math.max(2, Math.min(activeCount - 1, target));
+      }
+    } else {
+      // Team mode: everyone plays until round timer or everyone finishes
+      this.qualifyQuota = activeCount;
+    }
+
+    this.qualifiedCount = 0;
+    this.roundTimeLeft = stageMeta.durationSec;
+    this.roundElapsed = 0;
+    this.roundBestRaceMs = null;
+    this.statusBanner = `라운드 ${roundIdx + 1}/${this.playlist.length} · ${stageMeta.name}`;
+    this.statusBannerTimer = 2.6;
+    this.camYaw = 0;
+
+    // Spawn 3D runners
+    activeParticipants.forEach((p, idx) => {
+      const spawn = this.activeStage!.spawnPoints[idx % this.activeStage!.spawnPoints.length];
+      const rig = buildCharacterRig(p.appearance, {
+        isPlayer: p.isPlayer,
+        teamId: p.teamId,
+        maxAnisotropy: this.maxAnisotropy,
+        castShadow: !this.isSoftwareGl,
+      });
+      rig.root.position.copy(spawn);
+      // Face -Z on race courses, face center on circular arenas
+      const initYaw =
+        stageMeta.category === 'race'
+          ? Math.PI
+          : Math.atan2(-spawn.x, -spawn.z);
+      rig.root.rotation.y = initYaw;
+      this.runnersGroup.add(rig.root);
+
+      this.runners.push({
+        state: p,
+        rig,
+        pos: spawn.clone(),
+        vel: new THREE.Vector3(),
+        yaw: initYaw,
+        grounded: true,
+        coyoteTimer: 0,
+        jumpBufferTimer: 0,
+        diveTimer: 0,
+        diveCooldown: 0,
+        tumbleTimer: 0,
+        checkpointIdx: 0,
+        aiSkill: 0.72 + Math.random() * 0.38,
+        aiLaneOffset: (Math.random() - 0.5) * 11,
+        aiDecisionTimer: Math.random() * 0.5,
+        aiTargetX: spawn.x,
+        aiTargetZ: spawn.z - 20,
+        aiJumpCooldown: 0,
+      });
+    });
+
+    // Start with 2-second flyover intro
+    this.phase = 'intro';
+    this.phaseTimer = 2.0;
+    this.lastCountdownBeep = 4;
+    this.camera.position.copy(this.activeStage.introCamStart);
+    this.camera.lookAt(this.activeStage.introCamLookAt);
+    this.callbacks.onPhaseChange('intro');
+    this.emitHud();
+  }
+
+  public enterPodium(): void {
+    this.clearActiveWorld();
+    this.phase = 'podium';
+    this.callbacks.onPhaseChange('podium');
+    this.scene.background = new THREE.Color(0x60a5fa);
+    this.scene.fog = new THREE.Fog(0xbfdbfe, 45, 160);
+
+    this.showcaseStage = buildShowcaseStage(this.maxAnisotropy);
+    this.scene.add(this.showcaseStage.group);
+
+    // Top 3 participants sorted by winner status & cumulative score
+    const sorted = [...this.participants].sort((a, b) => {
+      if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
+      if (b.cumulativeScore !== a.cumulativeScore) return b.cumulativeScore - a.cumulativeScore;
+      return a.roundRank - b.roundRank;
+    });
+
+    const spots: [number, number, number][] = [
+      [0, 1.5, -3.5],
+      [-2.9, 0.95, -3.5],
+      [2.9, 0.6, -3.5],
+    ];
+    sorted.slice(0, 3).forEach((p, idx) => {
+      const rig = buildCharacterRig(
+        { ...p.appearance, hatType: idx === 0 ? 'crown' : p.appearance.hatType },
+        {
+          isPlayer: false,
+          teamId: p.teamId,
+          maxAnisotropy: this.maxAnisotropy,
+          castShadow: !this.isSoftwareGl,
+        }
+      );
+      const [px, py, pz] = spots[idx];
+      rig.root.position.set(px, py, pz);
+      rig.root.scale.setScalar(idx === 0 ? 1.25 : 1.05);
+      this.runnersGroup.add(rig.root);
+      this.lobbyBuddyRigs.push({ rig, baseX: px, baseZ: pz, phase: idx * 0.9 });
+    });
+
+    // Celebratory 3D Confetti
+    const confettiColors = [0xf59e0b, 0x38bdf8, 0xf43f5e, 0x10b981, 0xa855f7, 0xfef08a];
+    const confGeo = new THREE.BoxGeometry(0.18, 0.04, 0.28);
+    for (let i = 0; i < 65; i++) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: confettiColors[i % confettiColors.length],
+        roughness: 0.35,
+        metalness: 0.2,
+      });
+      const mesh = new THREE.Mesh(confGeo, mat);
+      mesh.position.set((Math.random() - 0.5) * 14, 4 + Math.random() * 9, -3.5 + (Math.random() - 0.5) * 8);
+      this.fxGroup.add(mesh);
+      this.confetti.push({
+        mesh,
+        vel: new THREE.Vector3((Math.random() - 0.5) * 1.4, -1.5 - Math.random() * 1.8, (Math.random() - 0.5) * 1.4),
+        rotSpeed: new THREE.Vector3(Math.random() * 6, Math.random() * 6, Math.random() * 6),
+      });
+    }
+
+    this.camera.position.set(0, 4.4, 7.6);
+    this.camera.lookAt(0, 2.0, -3.5);
+    this.emitHud();
+  }
+
+  private performDive(runner: RunnerEntity): void {
+    runner.diveTimer = 0.42;
+    runner.diveCooldown = 1.15;
+    const fx = Math.sin(runner.yaw);
+    const fz = Math.cos(runner.yaw);
+    runner.vel.x = fx * 15.2;
+    runner.vel.z = fz * 15.2;
+    runner.vel.y = Math.max(runner.vel.y, 4.8);
+    runner.grounded = false;
+    if (runner.state.isPlayer) {
+      soundEngine.playDive();
+    }
+  }
+
+  private scheduleNextTick(): void {
+    if (this.disposed) return;
+    if (this.isSoftwareGl) {
+      this.afterDraw(() => this.tick());
+    } else {
+      this.frameId = requestAnimationFrame(() => this.tick());
+    }
+  }
+
+  private afterDraw(cb: () => void): void {
+    if (this.disposed) return;
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const sync = gl.fenceSync ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
+    gl.flush();
+    if (!sync) {
+      this.frameId = window.setTimeout(cb, 80);
+      return;
+    }
+    const poll = () => {
+      if (this.disposed) {
+        gl.deleteSync(sync);
+        return;
+      }
+      const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        this.frameId = window.setTimeout(poll, 5);
+      } else {
+        gl.deleteSync(sync);
+        this.frameId = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameId = window.setTimeout(poll, 5);
+  }
+
+  private tick(): void {
+    if (this.disposed) return;
+    const now = performance.now();
+    const rawDt = (now - this.lastTimeMs) / 1000;
+    this.lastTimeMs = now;
+    const dt = Math.min(0.05, Math.max(0.001, rawDt));
+    this.elapsed += dt;
+
+    if (this.statusBannerTimer > 0) {
+      this.statusBannerTimer -= dt;
+      if (this.statusBannerTimer <= 0) {
+        this.statusBanner = null;
+      }
+    }
+
+    if (this.phase === 'lobby') {
+      this.updateLobby(dt);
+    } else if (this.phase === 'podium') {
+      this.updatePodium(dt);
+    } else if (this.phase === 'intro') {
+      this.updateIntro(dt);
+    } else if (this.phase === 'countdown') {
+      this.updateCountdown(dt);
+    } else if (this.phase === 'playing') {
+      this.updatePlaying(dt);
+    } else if (this.phase === 'round_result') {
+      this.updateRoundResultCamera(dt);
+    }
+
+    this.renderer.render(this.scene, this.camera);
+
+    this.hudSyncTimer += dt;
+    if (this.hudSyncTimer >= 0.1) {
+      this.hudSyncTimer = 0;
+      this.emitHud();
+    }
+
+    this.scheduleNextTick();
+  }
+
+  private updateLobby(dt: number): void {
+    if (this.lobbyHeroRig) {
+      this.lobbyHeroRig.root.rotation.y = Math.sin(this.elapsed * 0.7) * 0.35;
+      animateCharacterRig(this.lobbyHeroRig, 0.8, true, 0, 0, false, this.elapsed, dt);
+    }
+    for (const b of this.lobbyBuddyRigs) {
+      animateCharacterRig(b.rig, 1.5, true, 0, 0, true, this.elapsed + b.phase, dt);
+    }
+    const camX = Math.sin(this.elapsed * 0.25) * 1.4;
+    this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, camX, 3, dt);
+    this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, 3.3, 3, dt);
+    this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, 8.6, 3, dt);
+    this.camera.lookAt(0, 1.4, -0.5);
+  }
+
+  private updatePodium(dt: number): void {
+    for (const b of this.lobbyBuddyRigs) {
+      animateCharacterRig(b.rig, 0, true, 0, 0, true, this.elapsed + b.phase, dt);
+    }
+    for (const c of this.confetti) {
+      c.mesh.position.addScaledVector(c.vel, dt);
+      c.mesh.rotation.x += c.rotSpeed.x * dt;
+      c.mesh.rotation.y += c.rotSpeed.y * dt;
+      if (c.mesh.position.y < 0.2) {
+        c.mesh.position.y = 11 + Math.random() * 4;
+        c.mesh.position.x = (Math.random() - 0.5) * 14;
+      }
+    }
+    const orbit = Math.sin(this.elapsed * 0.4) * 3.2;
+    this.camera.position.set(orbit, 4.3, 7.6);
+    this.camera.lookAt(0, 2.2, -3.5);
+  }
+
+  private updateIntro(dt: number): void {
+    if (!this.activeStage) return;
+    this.phaseTimer -= dt;
+    this.updateStageObstacles(dt, false);
+    const t = 1 - Math.max(0, this.phaseTimer) / 2.0;
+    const smooth = t * t * (3 - 2 * t);
+    this.camera.position.lerpVectors(this.activeStage.introCamStart, this.activeStage.introCamEnd, smooth);
+    this.camera.lookAt(this.activeStage.introCamLookAt);
+
+    if (this.phaseTimer <= 0) {
+      this.phase = 'countdown';
+      this.phaseTimer = 3.0;
+      this.lastCountdownBeep = 4;
+      this.callbacks.onPhaseChange('countdown');
+      this.emitHud();
+    }
+  }
+
+  private updateCountdown(dt: number): void {
+    this.phaseTimer -= dt;
+    this.updateStageObstacles(dt, false);
+
+    const sec = Math.ceil(this.phaseTimer);
+    if (sec < this.lastCountdownBeep && sec >= 1) {
+      this.lastCountdownBeep = sec;
+      soundEngine.playCountdown(false);
+    }
+
+    this.updateChaseCamera(dt);
+
+    if (this.phaseTimer <= 0) {
+      soundEngine.playCountdown(true);
+      this.phase = 'playing';
+      this.statusBanner = '출발!';
+      this.statusBannerTimer = 1.2;
+      this.callbacks.onPhaseChange('playing');
+      this.emitHud();
+    }
+  }
+
+  private updateRoundResultCamera(dt: number): void {
+    this.updateStageObstacles(dt, false);
+    if (this.activeStage) {
+      const a = this.elapsed * 0.35;
+      const c = this.activeStage.arenaCenter;
+      this.camera.position.set(c.x + Math.cos(a) * 26, c.y + 18, c.z + Math.sin(a) * 26);
+      this.camera.lookAt(c);
+    }
+  }
+
+  private updateStageObstacles(dt: number, activePlay: boolean): void {
+    const stage = this.activeStage;
+    if (!stage) return;
+
+    // Moving & falling platforms
+    for (const p of stage.platforms) {
+      if (p.movingX) {
+        p.x = p.baseX + Math.sin(this.elapsed * p.movingX.speed + p.movingX.phase) * p.movingX.amp;
+        p.mesh.position.x = p.x;
+      }
+      if (p.falling && activePlay) {
+        if (p.falling.state === 'idle' && this.roundElapsed >= p.falling.triggerTime) {
+          p.falling.state = 'shaking';
+          p.falling.timer = 2.4;
+        } else if (p.falling.state === 'shaking') {
+          p.falling.timer -= dt;
+          p.mesh.position.x = p.baseX + (Math.random() - 0.5) * 0.25;
+          p.mesh.position.z = p.baseZ + (Math.random() - 0.5) * 0.25;
+          if (p.falling.timer <= 0) {
+            p.falling.state = 'falling';
+            p.falling.timer = 1.6;
+          }
+        } else if (p.falling.state === 'falling') {
+          p.falling.timer -= dt;
+          p.y -= 18 * dt;
+          p.mesh.position.y = p.y;
+          if (p.falling.timer <= 0) {
+            p.falling.state = 'gone';
+            p.mesh.visible = false;
+          }
+        }
+      }
+    }
+
+    // Turntables
+    for (const tt of stage.turntables) {
+      tt.angle += tt.omega * dt;
+      tt.mesh.rotation.y = tt.angle;
+    }
+
+    // Seesaws: spring restoring torque + runner weight torque
+    for (const ss of stage.seesaws) {
+      let torque = -ss.angle * 3.4 - ss.angularVel * 2.1; // gentle self-centering spring
+      if (activePlay) {
+        for (const r of this.runners) {
+          if (r.state.eliminated || !r.grounded) continue;
+          const dx = r.pos.x - ss.x;
+          const dz = r.pos.z - ss.z;
+          if (Math.abs(dx) <= ss.w / 2 + 0.3 && Math.abs(dz) <= ss.d / 2 + 0.3) {
+            // Negative angle tilts right side down, positive tilts left side down
+            torque -= (dx / (ss.w / 2)) * 2.2;
+          }
+        }
+      }
+      ss.angularVel += torque * dt;
+      ss.angle = THREE.MathUtils.clamp(ss.angle + ss.angularVel * dt, -ss.maxAngle, ss.maxAngle);
+      if (Math.abs(ss.angle) >= ss.maxAngle) {
+        ss.angularVel *= 0.2;
+      }
+      ss.mesh.rotation.z = ss.angle;
+    }
+
+    // Sweepers
+    for (const sw of stage.sweepers) {
+      if (activePlay && sw.accel !== 0) {
+        const sign = sw.omega >= 0 ? 1 : -1;
+        const mag = Math.min(sw.maxOmega, Math.abs(sw.omega) + Math.abs(sw.accel) * dt);
+        sw.omega = sign * mag;
+      }
+      sw.angle += sw.omega * dt;
+      sw.mesh.rotation.y = sw.angle;
+    }
+
+    // Pendulums
+    for (const pd of stage.pendulums) {
+      const a = Math.sin(this.elapsed * pd.speed + pd.phase) * pd.maxAngle;
+      pd.pivotGroup.rotation.z = a;
+      pd.curX = pd.pivotX + Math.sin(a) * pd.ropeLen;
+      pd.curY = pd.pivotY - Math.cos(a) * pd.ropeLen;
+      pd.curZ = pd.pivotZ;
+    }
+
+    // Bumpers spring pulse
+    for (const b of stage.bumpers) {
+      if (b.pulseTimer > 0) {
+        b.pulseTimer = Math.max(0, b.pulseTimer - dt);
+        const s = 1 + Math.sin((b.pulseTimer / 0.22) * Math.PI) * 0.24;
+        b.mesh.scale.set(s, 1 / Math.sqrt(s), s);
+      } else {
+        b.mesh.scale.set(1, 1, 1);
+      }
+    }
+
+    // Hex tiles countdown & vanishing
+    if (stage.hexMesh && stage.hexTiles.length > 0 && activePlay) {
+      let dirtyMatrix = false;
+      let dirtyColor = false;
+      for (const tile of stage.hexTiles) {
+        if (tile.state === 'triggered') {
+          tile.timer -= dt;
+          if (tile.timer <= 0) {
+            tile.state = 'gone';
+            _dummy.position.set(tile.x, -999, tile.z);
+            _dummy.scale.set(0.001, 0.001, 0.001);
+            _dummy.updateMatrix();
+            stage.hexMesh.setMatrixAt(tile.index, _dummy.matrix);
+            dirtyMatrix = true;
+          } else {
+            const flash = tile.timer < 0.25 ? _whiteColor : _warnColor;
+            stage.hexMesh.setColorAt(tile.index, flash);
+            dirtyColor = true;
+          }
+        }
+      }
+      if (dirtyMatrix) stage.hexMesh.instanceMatrix.needsUpdate = true;
+      if (dirtyColor && stage.hexMesh.instanceColor) stage.hexMesh.instanceColor.needsUpdate = true;
+    }
+
+    // Collectible Rings & Crown rotation + respawning
+    for (const ring of stage.rings) {
+      if (ring.active) {
+        ring.mesh.visible = true;
+        ring.mesh.rotation.y = this.elapsed * (ring.isCrownBonus ? 2.6 : 1.9) + ring.id;
+        ring.mesh.position.y = ring.y + Math.sin(this.elapsed * 3.2 + ring.id) * 0.24;
+      } else {
+        ring.mesh.visible = false;
+        ring.respawnTimer -= dt;
+        if (ring.respawnTimer <= 0) {
+          ring.active = true;
+          ring.mesh.visible = true;
+        }
+      }
+    }
+
+    if (stage.crownGoal) {
+      stage.crownGoal.mesh.rotation.y = this.elapsed * 2.2;
+      stage.crownGoal.mesh.position.y = stage.crownGoal.y + Math.sin(this.elapsed * 3.4) * 0.32;
+    }
+  }
+
+  private updatePlaying(dt: number): void {
+    const stage = this.activeStage;
+    const config = this.config;
+    if (!stage || !config) return;
+
+    this.roundElapsed += dt;
+    this.roundTimeLeft = Math.max(0, this.roundTimeLeft - dt);
+
+    // Keyboard camera yaw adjust (Q/E)
+    if (this.keys.has('KeyQ')) this.camYaw += 2.2 * dt;
+    if (this.keys.has('KeyE')) this.camYaw -= 2.2 * dt;
+
+    this.updateStageObstacles(dt, true);
+
+    const stageMeta = STAGE_MAP[stage.stageId];
+
+    // Step physics for each active runner
+    for (const runner of this.runners) {
+      if (runner.state.isRemote) {
+        if (runner.state.eliminated) {
+          runner.rig.root.visible = false;
+          continue;
+        }
+        if (stageMeta.category === 'survival') {
+          runner.state.survivedSec += dt;
+          runner.state.roundScore = Math.max(
+            runner.state.roundScore,
+            Math.floor(runner.state.survivedSec * 3)
+          );
+        }
+        if (runner.remoteTargetPos) {
+          runner.pos.x += runner.vel.x * dt * 0.38;
+          runner.pos.z += runner.vel.z * dt * 0.38;
+          runner.pos.x = THREE.MathUtils.damp(runner.pos.x, runner.remoteTargetPos.x, 6.5, dt);
+          runner.pos.y = THREE.MathUtils.damp(runner.pos.y, runner.remoteTargetPos.y, 8.5, dt);
+          runner.pos.z = THREE.MathUtils.damp(runner.pos.z, runner.remoteTargetPos.z, 6.5, dt);
+        }
+        if (runner.remoteTargetYaw !== undefined) {
+          let diff = runner.remoteTargetYaw - runner.yaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          runner.yaw += diff * Math.min(1, 14 * dt);
+        }
+        runner.rig.root.position.copy(runner.pos);
+        runner.rig.root.rotation.y = runner.yaw;
+        const remoteSpeed = Math.hypot(runner.vel.x, runner.vel.z);
+        animateCharacterRig(
+          runner.rig,
+          remoteSpeed,
+          runner.grounded,
+          runner.diveTimer,
+          runner.tumbleTimer,
+          runner.state.finished,
+          this.elapsed,
+          dt
+        );
+        continue;
+      }
+
+      if (runner.state.eliminated || runner.state.finished) {
+        if (runner.state.finished) {
+          animateCharacterRig(runner.rig, 0, true, 0, 0, true, this.elapsed, dt);
+        }
+        continue;
+      }
+
+      // Survival time tracking & team survival points
+      if (stageMeta.category === 'survival') {
+        runner.state.survivedSec += dt;
+        runner.state.roundScore = Math.floor(runner.state.survivedSec * 3);
+      }
+
+      // Update timers
+      if (runner.diveTimer > 0) runner.diveTimer = Math.max(0, runner.diveTimer - dt);
+      if (runner.diveCooldown > 0) runner.diveCooldown = Math.max(0, runner.diveCooldown - dt);
+      if (runner.tumbleTimer > 0) runner.tumbleTimer = Math.max(0, runner.tumbleTimer - dt);
+      if (runner.jumpBufferTimer > 0) runner.jumpBufferTimer = Math.max(0, runner.jumpBufferTimer - dt);
+      if (runner.aiJumpCooldown > 0) runner.aiJumpCooldown = Math.max(0, runner.aiJumpCooldown - dt);
+
+      // Desired movement input
+      _moveDir.set(0, 0, 0);
+      if (runner.state.isPlayer) {
+        let ix = this.touchMoveX;
+        let iz = this.touchMoveZ;
+        if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) iz -= 1;
+        if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) iz += 1;
+        if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) ix -= 1;
+        if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) ix += 1;
+
+        if (ix !== 0 || iz !== 0) {
+          const len = Math.hypot(ix, iz);
+          ix /= len;
+          iz /= len;
+          // Rotate input relative to camera yaw
+          const cos = Math.cos(this.camYaw);
+          const sin = Math.sin(this.camYaw);
+          _moveDir.set(ix * cos + iz * sin, 0, -ix * sin + iz * cos);
+        }
+      } else {
+        this.computeBotSteering(runner, stage, stageMeta.category, dt, _moveDir);
+      }
+
+      // Apply movement acceleration
+      const maxSpeed = runner.state.isPlayer ? 10.6 : 8.4 + runner.aiSkill * 2.5;
+      const accel = runner.grounded ? 42 : 17;
+      if (runner.diveTimer <= 0 && runner.tumbleTimer <= 0) {
+        if (_moveDir.lengthSq() > 0.001) {
+          const targetVx = _moveDir.x * maxSpeed;
+          const targetVz = _moveDir.z * maxSpeed;
+          runner.vel.x = THREE.MathUtils.damp(runner.vel.x, targetVx, accel * 0.25, dt);
+          runner.vel.z = THREE.MathUtils.damp(runner.vel.z, targetVz, accel * 0.25, dt);
+          const targetYaw = Math.atan2(_moveDir.x, _moveDir.z);
+          let diff = targetYaw - runner.yaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          runner.yaw += diff * Math.min(1, 14 * dt);
+        } else if (runner.grounded) {
+          runner.vel.x = THREE.MathUtils.damp(runner.vel.x, 0, 12, dt);
+          runner.vel.z = THREE.MathUtils.damp(runner.vel.z, 0, 12, dt);
+        }
+      } else {
+        // Gentle drag during dive/tumble
+        runner.vel.x *= 1 - 1.2 * dt;
+        runner.vel.z *= 1 - 1.2 * dt;
+      }
+
+      // Coyote time & buffered jump
+      if (runner.grounded) {
+        runner.coyoteTimer = 0.12;
+      } else {
+        runner.coyoteTimer = Math.max(0, runner.coyoteTimer - dt);
+      }
+
+      if (runner.jumpBufferTimer > 0 && runner.coyoteTimer > 0 && runner.tumbleTimer <= 0) {
+        runner.vel.y = 11.4;
+        runner.grounded = false;
+        runner.coyoteTimer = 0;
+        runner.jumpBufferTimer = 0;
+        if (runner.state.isPlayer) soundEngine.playJump();
+      }
+
+      // Gravity
+      runner.vel.y -= 28.5 * dt;
+
+      // Integrate position
+      const prevY = runner.pos.y;
+      runner.pos.x += runner.vel.x * dt;
+      runner.pos.y += runner.vel.y * dt;
+      runner.pos.z += runner.vel.z * dt;
+
+      // Resolve ground collisions (platforms, turntables, seesaws, hex tiles)
+      runner.grounded = false;
+      this.resolveGroundCollisions(runner, stage, prevY, dt);
+
+      // Resolve obstacle collisions (bumpers, sweepers, pendulums)
+      this.resolveObstacleCollisions(runner, stage);
+
+      // Resolve collectible rings & crown goal
+      this.resolveGoalsAndPickups(runner, stage, stageMeta.category);
+
+      // Race checkpoint updates
+      if (stage.checkpoints.length > 0) {
+        for (let ci = runner.checkpointIdx + 1; ci < stage.checkpoints.length; ci++) {
+          if (runner.pos.z <= stage.checkpoints[ci].z + 2) {
+            runner.checkpointIdx = ci;
+          }
+        }
+      }
+
+      // Fall-out handling
+      if (runner.pos.y < stage.killY) {
+        if (stageMeta.category === 'survival') {
+          // Eliminated in Survival!
+          runner.state.eliminated = true;
+          runner.rig.root.visible = false;
+          if (runner.state.isPlayer) {
+            soundEngine.playEliminate();
+            this.statusBanner = '탈락! 슬라임에 빠졌습니다';
+            this.statusBannerTimer = 2.5;
+          }
+        } else {
+          // Respawn at last checkpoint in Race or Crown Blitz
+          const cp = stage.checkpoints[runner.checkpointIdx] || { x: 0, y: 1, z: 2 };
+          runner.pos.set(cp.x + (Math.random() - 0.5) * 5, cp.y + 2.5, cp.z);
+          runner.vel.set(0, 0, 0);
+          runner.tumbleTimer = 0;
+          runner.diveTimer = 0;
+          if (runner.state.isPlayer) soundEngine.playBounce();
+        }
+      }
+
+      // Update mesh transform & animation
+      runner.rig.root.position.copy(runner.pos);
+      runner.rig.root.rotation.y = runner.yaw;
+      const horizSpeed = Math.hypot(runner.vel.x, runner.vel.z);
+      animateCharacterRig(
+        runner.rig,
+        horizSpeed,
+        runner.grounded,
+        runner.diveTimer,
+        runner.tumbleTimer,
+        false,
+        this.elapsed,
+        dt
+      );
+    }
+
+    // Soft runner-to-runner body bumping
+    for (let i = 0; i < this.runners.length; i++) {
+      const a = this.runners[i];
+      if (a.state.eliminated || a.state.finished) continue;
+      for (let j = i + 1; j < this.runners.length; j++) {
+        const b = this.runners[j];
+        if (b.state.eliminated || b.state.finished) continue;
+        if (Math.abs(a.pos.y - b.pos.y) > 1.3) continue;
+        const dx = b.pos.x - a.pos.x;
+        const dz = b.pos.z - a.pos.z;
+        const distSq = dx * dx + dz * dz;
+        const minDist = 0.96;
+        if (distSq > 0.0001 && distSq < minDist * minDist) {
+          const dist = Math.sqrt(distSq);
+          const overlap = (minDist - dist) * 0.5;
+          const nx = dx / dist;
+          const nz = dz / dist;
+          a.pos.x -= nx * overlap;
+          a.pos.z -= nz * overlap;
+          b.pos.x += nx * overlap;
+          b.pos.z += nz * overlap;
+          const push = 2.4;
+          a.vel.x -= nx * push * dt * 10;
+          a.vel.z -= nz * push * dt * 10;
+          b.vel.x += nx * push * dt * 10;
+          b.vel.z += nz * push * dt * 10;
+        }
+      }
+    }
+
+    // Broadcast local runner motion to classroom peers at ~15Hz
+    const player = this.runners.find((r) => r.state.isPlayer);
+    if (this.isClassroomRoom && !this.isSpectator && player) {
+      this.motionEmitTimer += dt;
+      if (this.motionEmitTimer >= 0.066) {
+        this.motionEmitTimer = 0;
+        this.callbacks.onLocalMotion?.({
+          x: player.pos.x,
+          y: player.pos.y,
+          z: player.pos.z,
+          yaw: player.yaw,
+          vx: player.vel.x,
+          vz: player.vel.z,
+          grounded: player.grounded,
+          diving: player.diveTimer > 0,
+          tumbling: player.tumbleTimer > 0,
+          finished: player.state.finished,
+          eliminated: player.state.eliminated,
+          roundScore: player.state.roundScore,
+          finishTimeMs: player.state.finishTimeMs,
+        });
+      }
+    }
+
+    // Keep keyLight shadow frustum centered near player or spectated target
+    const lightFocus =
+      player && !player.state.eliminated
+        ? player
+        : this.runners.find((r) => r.state.id === this.spectateTargetId && !r.state.eliminated) ||
+          this.runners.find((r) => !r.state.eliminated);
+    if (lightFocus) {
+      this.keyLight.position.set(lightFocus.pos.x + 24, lightFocus.pos.y + 42, lightFocus.pos.z + 24);
+      this.keyLight.target.position.copy(lightFocus.pos);
+    }
+
+    this.updateChaseCamera(dt);
+    this.checkRoundEndConditions();
+  }
+
+  private resolveGroundCollisions(
+    runner: RunnerEntity,
+    stage: StageBuildResult,
+    prevY: number,
+    dt: number
+  ): void {
+    const footPad = 0.42;
+
+    // 1. Box Platforms
+    for (const p of stage.platforms) {
+      if (p.falling && p.falling.state === 'gone') continue;
+      if (
+        Math.abs(runner.pos.x - p.x) <= p.w / 2 + footPad &&
+        Math.abs(runner.pos.z - p.z) <= p.d / 2 + footPad
+      ) {
+        let surfaceY = p.y + p.h / 2;
+        if (p.slopeZ) {
+          const localZ = (p.z - runner.pos.z) / p.d; // -0.5 at back to +0.5 at front (-Z)
+          surfaceY += localZ * p.slopeZ;
+        }
+        if (runner.vel.y <= 0.6 && prevY >= surfaceY - 0.75 && runner.pos.y <= surfaceY + 0.12) {
+          runner.pos.y = surfaceY;
+          if (p.bouncy) {
+            runner.vel.y = p.bounceVelocity || 17;
+            runner.grounded = false;
+            if (runner.state.isPlayer) soundEngine.playBounce();
+          } else {
+            runner.vel.y = 0;
+            runner.grounded = true;
+            if (p.conveyorZ) runner.pos.z += p.conveyorZ * dt;
+            if (p.conveyorX) runner.pos.x += p.conveyorX * dt;
+            if (p.movingX) {
+              const vx =
+                Math.cos(this.elapsed * p.movingX.speed + p.movingX.phase) *
+                p.movingX.amp *
+                p.movingX.speed;
+              runner.pos.x += vx * dt;
+            }
+          }
+          return;
+        }
+      }
+    }
+
+    // 2. Turntables
+    for (const tt of stage.turntables) {
+      const dx = runner.pos.x - tt.x;
+      const dz = runner.pos.z - tt.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist <= tt.radius + 0.25) {
+        const surfaceY = tt.y;
+        if (runner.vel.y <= 0.6 && prevY >= surfaceY - 0.75 && runner.pos.y <= surfaceY + 0.12) {
+          runner.pos.y = surfaceY;
+          runner.vel.y = 0;
+          runner.grounded = true;
+          // Tangential carry velocity from rotating turntable
+          if (tt.omega !== 0) {
+            const dAngle = tt.omega * dt;
+            const cos = Math.cos(dAngle);
+            const sin = Math.sin(dAngle);
+            const nx = dx * cos + dz * sin;
+            const nz = -dx * sin + dz * cos;
+            runner.pos.x = tt.x + nx;
+            runner.pos.z = tt.z + nz;
+          }
+          return;
+        }
+      }
+    }
+
+    // 3. Seesaws
+    for (const ss of stage.seesaws) {
+      const dx = runner.pos.x - ss.x;
+      const dz = runner.pos.z - ss.z;
+      if (Math.abs(dx) <= ss.w / 2 + 0.35 && Math.abs(dz) <= ss.d / 2 + 0.35) {
+        const surfaceY = ss.y + ss.h / 2 + Math.sin(ss.angle) * dx;
+        if (runner.vel.y <= 0.8 && prevY >= surfaceY - 0.9 && runner.pos.y <= surfaceY + 0.18) {
+          runner.pos.y = surfaceY;
+          runner.vel.y = 0;
+          runner.grounded = true;
+          // Gravity slide along tilted seesaw
+          runner.vel.x -= Math.sin(ss.angle) * 14.5 * dt;
+          return;
+        }
+      }
+    }
+
+    // 4. Hex Tiles (Hex-A-Drop)
+    if (stage.hexTiles.length > 0) {
+      for (const tile of stage.hexTiles) {
+        if (tile.state === 'gone') continue;
+        if (Math.abs(runner.pos.y - tile.y) > 1.2) continue;
+        const dx = runner.pos.x - tile.x;
+        const dz = runner.pos.z - tile.z;
+        if (dx * dx + dz * dz <= tile.radius * tile.radius) {
+          if (runner.vel.y <= 0.6 && prevY >= tile.y - 0.75 && runner.pos.y <= tile.y + 0.14) {
+            runner.pos.y = tile.y;
+            runner.vel.y = 0;
+            runner.grounded = true;
+            if (tile.state === 'solid') {
+              tile.state = 'triggered';
+              tile.timer = 0.68;
+              if (runner.state.isPlayer) soundEngine.playTileCrack();
+            }
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  private resolveObstacleCollisions(runner: RunnerEntity, stage: StageBuildResult): void {
+    // 1. Bumpers
+    for (const b of stage.bumpers) {
+      if (runner.pos.y > b.y + b.height + 0.3 || runner.pos.y + 1.5 < b.y) continue;
+      const dx = runner.pos.x - b.x;
+      const dz = runner.pos.z - b.z;
+      const minD = b.radius + 0.48;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < minD * minD && dSq > 0.0001) {
+        const d = Math.sqrt(dSq);
+        const nx = dx / d;
+        const nz = dz / d;
+        runner.pos.x = b.x + nx * (minD + 0.05);
+        runner.pos.z = b.z + nz * (minD + 0.05);
+        runner.vel.x = nx * b.impulse;
+        runner.vel.z = nz * b.impulse;
+        runner.vel.y = Math.max(runner.vel.y, 4.5);
+        runner.tumbleTimer = 0.25;
+        b.pulseTimer = 0.22;
+        if (runner.state.isPlayer) soundEngine.playBounce();
+      }
+    }
+
+    // 2. Rotating Sweepers (line segment distance check)
+    for (const sw of stage.sweepers) {
+      // Check vertical overlap with runner body (pos.y to pos.y + 1.55)
+      if (runner.pos.y > sw.y + sw.beamRadius + 0.18 || runner.pos.y + 1.5 < sw.y - sw.beamRadius) {
+        continue;
+      }
+      const cos = Math.cos(-sw.angle);
+      const sin = Math.sin(-sw.angle);
+      const rx = runner.pos.x - sw.x;
+      const rz = runner.pos.z - sw.z;
+      // Rotate runner into sweeper local frame where beam lies on X axis
+      const lx = rx * cos - rz * sin;
+      const lz = rx * sin + rz * cos;
+
+      const minX = sw.doubleSided ? -sw.length : 0;
+      const clampedX = THREE.MathUtils.clamp(lx, minX, sw.length);
+      const distX = lx - clampedX;
+      const distZ = lz;
+      const hitDist = sw.beamRadius + 0.44;
+      if (distX * distX + distZ * distZ < hitDist * hitDist) {
+        // Compute tangential sweep direction in world space
+        const tangentSign = sw.omega >= 0 ? 1 : -1;
+        const localPushZ = (lx >= 0 ? -1 : 1) * tangentSign;
+        const worldPushX = -sin * localPushZ;
+        const worldPushZ = cos * localPushZ;
+
+        runner.vel.x = worldPushX * sw.knockback + (rx / (Math.hypot(rx, rz) + 0.1)) * 4;
+        runner.vel.z = worldPushZ * sw.knockback + (rz / (Math.hypot(rx, rz) + 0.1)) * 4;
+        runner.vel.y = 5.8;
+        runner.grounded = false;
+        runner.tumbleTimer = 0.36;
+        if (runner.state.isPlayer) soundEngine.playBounce();
+      }
+    }
+
+    // 3. Swinging Pendulums
+    for (const pd of stage.pendulums) {
+      const dx = runner.pos.x - pd.curX;
+      const dy = runner.pos.y + 0.85 - pd.curY;
+      const dz = runner.pos.z - pd.curZ;
+      const hitR = pd.ballRadius + 0.46;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (dSq < hitR * hitR && dSq > 0.001) {
+        const d = Math.sqrt(dSq);
+        runner.vel.x = (dx / d) * 15.5;
+        runner.vel.z = (dz / d) * 12;
+        runner.vel.y = 6.2;
+        runner.grounded = false;
+        runner.tumbleTimer = 0.4;
+        if (runner.state.isPlayer) soundEngine.playBounce();
+      }
+    }
+  }
+
+  private resolveGoalsAndPickups(
+    runner: RunnerEntity,
+    stage: StageBuildResult,
+    category: 'race' | 'survival' | 'points_final'
+  ): void {
+    // Race Finish Line
+    if (category === 'race' && stage.finishZ !== null && runner.pos.z <= stage.finishZ) {
+      runner.state.finished = true;
+      runner.state.finishTimeMs = Math.round(this.roundElapsed * 1000);
+      this.qualifiedCount += 1;
+      runner.state.roundRank = this.qualifiedCount;
+      const pts = Math.max(20, 105 - (this.qualifiedCount - 1) * 6);
+      runner.state.roundScore = pts;
+
+      if (runner.state.isPlayer) {
+        this.roundBestRaceMs = runner.state.finishTimeMs;
+        soundEngine.playQualify();
+        this.statusBanner = `통과! ${this.qualifiedCount}위로 결승선 도착 (+${pts}점)`;
+        this.statusBannerTimer = 3.0;
+      }
+    }
+
+    // Collectible Rings (Crown Blitz)
+    for (const ring of stage.rings) {
+      if (!ring.active) continue;
+      const dx = runner.pos.x - ring.x;
+      const dy = runner.pos.y + 0.9 - ring.y;
+      const dz = runner.pos.z - ring.z;
+      if (dx * dx + dy * dy + dz * dz <= ring.radius * ring.radius) {
+        ring.active = false;
+        ring.respawnTimer = ring.id === 999 ? 8.5 : 5.5;
+        runner.state.ringsCollected += 1;
+        runner.state.roundScore += ring.value;
+        if (runner.state.isPlayer) {
+          soundEngine.playRingCollect();
+          this.statusBanner = ring.id === 999 ? '메가 크라운 링 획득! (+50점)' : `링 획득! (+${ring.value}점)`;
+          this.statusBannerTimer = 1.2;
+        }
+      }
+    }
+
+    // Solo Final Golden Crown Grab
+    if (stage.crownGoal) {
+      const dx = runner.pos.x - stage.crownGoal.x;
+      const dy = runner.pos.y + 0.9 - stage.crownGoal.y;
+      const dz = runner.pos.z - stage.crownGoal.z;
+      if (dx * dx + dy * dy + dz * dz <= stage.crownGoal.radius * stage.crownGoal.radius) {
+        runner.state.grabbedCrown = true;
+        runner.state.finished = true;
+        runner.state.roundScore += 150;
+        runner.state.roundRank = 1;
+        this.qualifiedCount += 1;
+        if (runner.state.isPlayer) {
+          soundEngine.playVictory();
+          this.statusBanner = '황금 크라운 획득!';
+          this.statusBannerTimer = 3.0;
+        } else {
+          soundEngine.playEliminate();
+          this.statusBanner = `${runner.state.name}님이 크라운을 차지했습니다!`;
+          this.statusBannerTimer = 3.0;
+        }
+        this.finishRound();
+      }
+    }
+  }
+
+  private computeBotSteering(
+    bot: RunnerEntity,
+    stage: StageBuildResult,
+    category: 'race' | 'survival' | 'points_final',
+    dt: number,
+    outDir: THREE.Vector3
+  ): void {
+    bot.aiDecisionTimer -= dt;
+
+    if (category === 'race' && stage.finishZ !== null) {
+      if (bot.aiDecisionTimer <= 0) {
+        bot.aiDecisionTimer = 0.45 + Math.random() * 0.45;
+        bot.aiLaneOffset = THREE.MathUtils.clamp(
+          bot.aiLaneOffset + (Math.random() - 0.5) * 4.5,
+          -7.2,
+          7.2
+        );
+      }
+
+      // Steer toward finish with slight lane weaving and moving bridge tracking
+      let targetX = bot.aiLaneOffset;
+      if (stage.stageId === 'obstacle_sprint' && bot.pos.z < -68 && bot.pos.z > -84) {
+        const bridge = stage.platforms.find((p) => p.id === 'moving_bridge');
+        if (bridge) targetX = bridge.x;
+      } else if (stage.stageId === 'whirly_seesaw' && bot.pos.z < -10 && bot.pos.z > -48) {
+        // Aim at nearest seesaw ahead
+        const nextSS = stage.seesaws.find((s) => s.z < bot.pos.z + 2);
+        if (nextSS) targetX = nextSS.x + (Math.random() - 0.5) * 2;
+      }
+
+      // Avoid bumpers directly ahead
+      for (const b of stage.bumpers) {
+        const dz = bot.pos.z - b.z;
+        const dx = bot.pos.x - b.x;
+        if (dz > 0 && dz < 4.5 && Math.abs(dx) < b.radius + 1.2) {
+          targetX += dx >= 0 ? 3.5 : -3.5;
+        }
+      }
+
+      outDir.set(targetX - bot.pos.x, 0, -10).normalize();
+
+      // Jump across gaps or near sweepers
+      if (bot.grounded && bot.aiJumpCooldown <= 0) {
+        const nearGap =
+          (stage.stageId === 'obstacle_sprint' && (Math.abs(bot.pos.z + 73.5) < 1.6 || Math.abs(bot.pos.z + 83.5) < 1.6)) ||
+          (stage.stageId === 'whirly_seesaw' && Math.abs(bot.pos.z + 102) < 2.2);
+        let nearSweeper = false;
+        for (const sw of stage.sweepers) {
+          if (Math.hypot(bot.pos.x - sw.x, bot.pos.z - sw.z) < sw.length + 0.8) {
+            nearSweeper = Math.random() < 0.08 * bot.aiSkill;
+          }
+        }
+        if (nearGap || nearSweeper) {
+          bot.jumpBufferTimer = 0.1;
+          bot.aiJumpCooldown = 0.65;
+        }
+      }
+    } else if (stage.stageId === 'hex_drop') {
+      // Find nearest solid hex tile on same layer
+      if (bot.aiDecisionTimer <= 0) {
+        bot.aiDecisionTimer = 0.22 + Math.random() * 0.25;
+        let bestDist = Infinity;
+        let bestTile = null;
+        for (const tile of stage.hexTiles) {
+          if (tile.state !== 'solid') continue;
+          if (Math.abs(tile.y - bot.pos.y) > 2.2) continue;
+          const d = Math.hypot(tile.x - bot.pos.x, tile.z - bot.pos.z);
+          if (d > 1.2 && d < bestDist) {
+            bestDist = d;
+            bestTile = tile;
+          }
+        }
+        if (bestTile) {
+          bot.aiTargetX = bestTile.x;
+          bot.aiTargetZ = bestTile.z;
+        } else {
+          bot.aiTargetX = 0;
+          bot.aiTargetZ = 0;
+        }
+      }
+      outDir.set(bot.aiTargetX - bot.pos.x, 0, bot.aiTargetZ - bot.pos.z);
+      if (outDir.lengthSq() > 0.1) outDir.normalize();
+      if (bot.grounded && bot.aiJumpCooldown <= 0 && Math.random() < 0.045) {
+        bot.jumpBufferTimer = 0.1;
+        bot.aiJumpCooldown = 0.55;
+      }
+    } else if (stage.stageId === 'jump_sweeper') {
+      // Stay on a safe non-falling ring tile at radius ~6.2 - 9.5
+      const curDist = Math.hypot(bot.pos.x, bot.pos.z);
+      const curAngle = Math.atan2(bot.pos.z, bot.pos.x);
+      const targetRad = 6.2;
+      const desiredAngle = curAngle + 0.35;
+      outDir.set(
+        Math.cos(desiredAngle) * targetRad - bot.pos.x,
+        0,
+        Math.sin(desiredAngle) * targetRad - bot.pos.z
+      );
+      if (curDist < 4.5) {
+        outDir.set(bot.pos.x, 0, bot.pos.z);
+      }
+      if (outDir.lengthSq() > 0.01) outDir.normalize();
+
+      // Jump when low sweeper approaches bot's angle
+      const lowBar = stage.sweepers[0];
+      if (lowBar && bot.grounded && bot.aiJumpCooldown <= 0) {
+        const botA = Math.atan2(bot.pos.z, bot.pos.x);
+        const diff1 = Math.abs(Math.atan2(Math.sin(botA + lowBar.angle), Math.cos(botA + lowBar.angle)));
+        const diff2 = Math.abs(Math.atan2(Math.sin(botA + lowBar.angle + Math.PI), Math.cos(botA + lowBar.angle + Math.PI)));
+        if (Math.min(diff1, diff2) < 0.38) {
+          if (Math.random() < 0.72 + bot.aiSkill * 0.24) {
+            bot.jumpBufferTimer = 0.1;
+            bot.aiJumpCooldown = 0.52;
+          }
+        }
+      }
+    } else {
+      // Crown Blitz: chase nearest active ring or climb toward crown!
+      if (bot.aiDecisionTimer <= 0) {
+        bot.aiDecisionTimer = 0.35 + Math.random() * 0.35;
+        if (stage.crownGoal && bot.pos.y > 1.8 && Math.random() < 0.75) {
+          bot.aiTargetX = stage.crownGoal.x;
+          bot.aiTargetZ = stage.crownGoal.z;
+        } else {
+          let bestScore = -Infinity;
+          for (const ring of stage.rings) {
+            if (!ring.active) continue;
+            const d = Math.hypot(ring.x - bot.pos.x, ring.z - bot.pos.z);
+            const score = ring.value * 1.4 - d;
+            if (score > bestScore) {
+              bestScore = score;
+              bot.aiTargetX = ring.x;
+              bot.aiTargetZ = ring.z;
+            }
+          }
+        }
+      }
+      outDir.set(bot.aiTargetX - bot.pos.x, 0, bot.aiTargetZ - bot.pos.z);
+      if (outDir.lengthSq() > 0.1) outDir.normalize();
+      if (bot.grounded && bot.aiJumpCooldown <= 0 && Math.random() < 0.04) {
+        bot.jumpBufferTimer = 0.1;
+        bot.aiJumpCooldown = 0.75;
+      }
+    }
+  }
+
+  private updateChaseCamera(dt: number): void {
+    const sinY = Math.sin(this.camYaw);
+    const cosY = Math.cos(this.camYaw);
+
+    if (this.isSpectator) {
+      if (this.spectateTargetId === 'overview') {
+        // Elevated broadcast overview following the lead runner or arena center
+        const active = this.runners.filter((r) => !r.state.eliminated);
+        let focusX = this.activeStage?.arenaCenter.x ?? 0;
+        let focusY = this.activeStage?.arenaCenter.y ?? 2;
+        let focusZ = this.activeStage?.arenaCenter.z ?? 0;
+        if (active.length > 0) {
+          const lead =
+            this.activeStage && STAGE_MAP[this.activeStage.stageId].category === 'race'
+              ? active.reduce((best, cur) => (cur.pos.z < best.pos.z ? cur : best), active[0])
+              : active[0];
+          focusX = lead.pos.x;
+          focusY = lead.pos.y;
+          focusZ = lead.pos.z;
+        }
+        const dist = 24;
+        const height = 16;
+        _camTargetPos.set(focusX + sinY * dist, focusY + height, focusZ + cosY * dist);
+        _camLookTarget.set(focusX, focusY + 1.5, focusZ);
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camTargetPos.x, 5.5, dt);
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camTargetPos.y, 5.5, dt);
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camTargetPos.z, 5.5, dt);
+        this.camera.lookAt(_camLookTarget);
+        return;
+      }
+
+      const spectateRunner =
+        this.runners.find((r) => r.state.id === this.spectateTargetId && !r.state.eliminated) ||
+        this.runners.find((r) => !r.state.eliminated) ||
+        this.runners[0];
+      if (!spectateRunner) return;
+
+      const dist = 11.4;
+      const height = 5.8;
+      _camTargetPos.set(
+        spectateRunner.pos.x + sinY * dist,
+        spectateRunner.pos.y + height,
+        spectateRunner.pos.z + cosY * dist
+      );
+      _camLookTarget.set(
+        spectateRunner.pos.x - sinY * 3.0,
+        spectateRunner.pos.y + 1.5,
+        spectateRunner.pos.z - cosY * 3.0
+      );
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camTargetPos.x, 7.5, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camTargetPos.y, 6.5, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camTargetPos.z, 7.5, dt);
+      this.camera.lookAt(_camLookTarget);
+      return;
+    }
+
+    const player = this.runners.find((r) => r.state.isPlayer);
+    // If player eliminated or finished, follow first active runner
+    const targetRunner =
+      player && !player.state.eliminated
+        ? player
+        : this.runners.find((r) => !r.state.eliminated && !r.state.finished) || player;
+    if (!targetRunner) return;
+
+    const dist = 10.6;
+    const height = 5.2;
+
+    _camTargetPos.set(
+      targetRunner.pos.x + sinY * dist,
+      targetRunner.pos.y + height,
+      targetRunner.pos.z + cosY * dist
+    );
+    _camLookTarget.set(
+      targetRunner.pos.x - sinY * 3.2,
+      targetRunner.pos.y + 1.5,
+      targetRunner.pos.z - cosY * 3.2
+    );
+
+    this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camTargetPos.x, 7.5, dt);
+    this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camTargetPos.y, 6.5, dt);
+    this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camTargetPos.z, 7.5, dt);
+    this.camera.lookAt(_camLookTarget);
+
+    // Subtle FOV widen during dive or high speed
+    const speed = Math.hypot(targetRunner.vel.x, targetRunner.vel.z);
+    const targetFov = targetRunner.diveTimer > 0 ? 63 : 56 + Math.min(5, Math.max(0, speed - 9) * 0.9);
+    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 7, dt);
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  private checkRoundEndConditions(): void {
+    const stage = this.activeStage;
+    const config = this.config;
+    if (!stage || !config) return;
+    const stageMeta = STAGE_MAP[stage.stageId];
+
+    const aliveRunners = this.runners.filter((r) => !r.state.eliminated);
+    const finishedRunners = this.runners.filter((r) => r.state.finished);
+
+    let shouldEnd = this.roundTimeLeft <= 0;
+
+    if (stageMeta.category === 'race') {
+      if (config.mode === 'solo_knockout' && this.qualifiedCount >= this.qualifyQuota) {
+        shouldEnd = true;
+      } else if (finishedRunners.length >= this.runners.length) {
+        shouldEnd = true;
+      } else if (
+        config.mode === 'solo_knockout' &&
+        finishedRunners.some((r) => r.state.isPlayer) &&
+        this.roundElapsed > 8 &&
+        this.qualifiedCount >= Math.max(1, this.qualifyQuota - 2) &&
+        this.roundTimeLeft > 6
+      ) {
+        // Speed up waiting time slightly once player already qualified
+        this.roundTimeLeft = Math.min(this.roundTimeLeft, 5.5);
+      }
+    } else if (stageMeta.category === 'survival') {
+      if (config.mode === 'solo_knockout') {
+        if (aliveRunners.length <= this.qualifyQuota || aliveRunners.length <= 1) {
+          shouldEnd = true;
+        }
+      } else {
+        // Team survival: end if <= 1 team has survivors left
+        const aliveTeams = new Set(aliveRunners.map((r) => r.state.teamId));
+        if (aliveTeams.size <= 1) {
+          shouldEnd = true;
+        }
+      }
+    }
+
+    if (shouldEnd) {
+      this.finishRound();
+    }
+  }
+
+  private computeTeamStandings(): TeamStanding[] {
+    if (!this.config || this.config.mode !== 'team_cumulative') return [];
+    const standings: TeamStanding[] = [];
+    for (let tid = 0; tid < this.config.teamCount; tid++) {
+      const members = this.participants.filter((p) => p.teamId === tid);
+      const roundScore = members.reduce((s, m) => s + m.roundScore, 0);
+      const cumulativeScore = members.reduce((s, m) => s + m.cumulativeScore, 0);
+      const aliveCount = members.filter((m) => !m.eliminated).length;
+      standings.push({
+        teamId: tid,
+        name: TEAMS[tid].name,
+        hex: TEAMS[tid].hex,
+        roundScore,
+        cumulativeScore,
+        aliveCount,
+        eliminated: this.eliminatedTeams.has(tid),
+      });
+    }
+    return standings.sort((a, b) => {
+      if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
+      const totalB = b.cumulativeScore + (this.phase === 'playing' ? b.roundScore : 0);
+      const totalA = a.cumulativeScore + (this.phase === 'playing' ? a.roundScore : 0);
+      return totalB - totalA;
+    });
+  }
+
+  private finishRound(): void {
+    if (this.phase !== 'playing' || !this.config || !this.activeStage) return;
+    this.phase = 'round_result';
+    this.callbacks.onPhaseChange('round_result');
+
+    const stageMeta = STAGE_MAP[this.activeStage.stageId];
+    const isFinalRound = this.currentRoundIdx === this.playlist.length - 1;
+
+    // Finalize scores for unfinished runners
+    for (const r of this.runners) {
+      if (stageMeta.category === 'race' && !r.state.finished) {
+        const progress = THREE.MathUtils.clamp(-r.pos.z / Math.abs(this.activeStage.finishZ || 140), 0, 0.95);
+        r.state.roundScore = Math.round(progress * 18);
+      } else if (stageMeta.category === 'survival' && !r.state.eliminated) {
+        r.state.roundScore += 65; // survival completion bonus
+      }
+    }
+
+    // Rank this round's runners
+    const rankedRunners = [...this.runners].sort((a, b) => {
+      if (a.state.grabbedCrown !== b.state.grabbedCrown) return a.state.grabbedCrown ? -1 : 1;
+      if (stageMeta.category === 'race') {
+        if (a.state.finished !== b.state.finished) return a.state.finished ? -1 : 1;
+        if (a.state.finished && b.state.finished) {
+          return (a.state.finishTimeMs || 999999) - (b.state.finishTimeMs || 999999);
+        }
+        return a.pos.z - b.pos.z;
+      }
+      if (stageMeta.category === 'survival') {
+        if (a.state.eliminated !== b.state.eliminated) return a.state.eliminated ? 1 : -1;
+        return b.state.survivedSec - a.state.survivedSec;
+      }
+      return b.state.roundScore - a.state.roundScore;
+    });
+
+    rankedRunners.forEach((r, idx) => {
+      r.state.roundRank = idx + 1;
+      r.state.cumulativeScore += r.state.roundScore;
+    });
+
+    // Apply elimination rules
+    if (this.config.mode === 'solo_knockout') {
+      rankedRunners.forEach((r, idx) => {
+        if (stageMeta.category === 'survival') {
+          if (idx >= this.qualifyQuota || r.state.eliminated) {
+            r.state.eliminated = true;
+          }
+        } else {
+          if (idx >= this.qualifyQuota) {
+            r.state.eliminated = true;
+          }
+        }
+      });
+    } else {
+      // Team Cumulative Mode: revive runners who fell in survival unless their team gets eliminated
+      rankedRunners.forEach((r) => {
+        r.state.eliminated = false;
+      });
+      if (this.config.teamElimination && !isFinalRound) {
+        const activeTeams = this.computeTeamStandings().filter((t) => !t.eliminated);
+        if (activeTeams.length > 2) {
+          const worstTeam = activeTeams[activeTeams.length - 1];
+          this.eliminatedTeams.add(worstTeam.teamId);
+          this.participants
+            .filter((p) => p.teamId === worstTeam.teamId)
+            .forEach((p) => {
+              p.eliminated = true;
+            });
+        }
+      }
+    }
+
+    const playerState = this.participants.find((p) => p.isPlayer);
+    const teamStandings = this.computeTeamStandings();
+
+    let winnerName = rankedRunners[0]?.state.name || '우승자';
+    let winnerTeamId: number | null = null;
+    let playerWonCrown = false;
+
+    if (this.config.mode === 'team_cumulative') {
+      const topTeam = teamStandings[0];
+      winnerTeamId = topTeam?.teamId ?? 0;
+      winnerName = topTeam?.name || '우승 팀';
+      playerWonCrown = Boolean(playerState && isFinalRound && playerState.teamId === winnerTeamId);
+    } else {
+      playerWonCrown = Boolean(
+        playerState && isFinalRound && !playerState.eliminated && playerState.roundRank === 1
+      );
+    }
+
+    const matchEndedEarly = Boolean(
+      !this.isClassroomRoom && playerState && !isFinalRound && playerState.eliminated
+    );
+
+    if (playerWonCrown) {
+      soundEngine.playVictory();
+    } else if (playerState?.eliminated) {
+      soundEngine.playEliminate();
+    } else {
+      soundEngine.playQualify();
+    }
+
+    const summary: RoundSummary = {
+      roundIndex: this.currentRoundIdx,
+      totalRounds: this.playlist.length,
+      stageId: this.activeStage.stageId,
+      mode: this.config.mode,
+      playerQualified: playerState ? !playerState.eliminated : true,
+      playerEliminated: playerState ? playerState.eliminated : false,
+      playerRank: playerState ? playerState.roundRank : 0,
+      playerRoundScore: playerState ? playerState.roundScore : 0,
+      playerCumulativeScore: playerState ? playerState.cumulativeScore : 0,
+      bestRaceMsInRound: this.roundBestRaceMs,
+      isFinalRound,
+      matchEndedEarly,
+      participants: this.participants.map((p) => ({ ...p })),
+      teamStandings,
+      winnerName,
+      winnerTeamId,
+      playerWonCrown,
+    };
+
+    this.emitHud();
+    if (!this.isSpectator && (isFinalRound || matchEndedEarly)) {
+      this.callbacks.onMatchComplete(summary);
+    }
+    this.callbacks.onRoundComplete(summary);
+  }
+
+  private emitHud(): void {
+    const playerRunner = this.runners.find((r) => r.state.isPlayer);
+    const playerState = this.participants.find((p) => p.isPlayer);
+    const stageId = this.activeStage?.stageId || 'obstacle_sprint';
+
+    // Compute live player rank
+    let liveRank = 1;
+    if (playerRunner && this.activeStage) {
+      const cat = STAGE_MAP[stageId].category;
+      for (const other of this.runners) {
+        if (other === playerRunner) continue;
+        if (cat === 'race') {
+          if (other.state.finished && !playerRunner.state.finished) liveRank++;
+          else if (!other.state.finished && !playerRunner.state.finished && other.pos.z < playerRunner.pos.z) {
+            liveRank++;
+          } else if (
+            other.state.finished &&
+            playerRunner.state.finished &&
+            (other.state.finishTimeMs || 0) < (playerRunner.state.finishTimeMs || 0)
+          ) {
+            liveRank++;
+          }
+        } else if (cat === 'survival') {
+          if (!other.state.eliminated && playerRunner.state.eliminated) liveRank++;
+          else if (other.state.survivedSec > playerRunner.state.survivedSec) liveRank++;
+        } else {
+          if (other.state.roundScore > playerRunner.state.roundScore) liveRank++;
+        }
+      }
+    }
+
+    const aliveCount = this.runners.filter((r) => !r.state.eliminated).length;
+
+    const spectatorTargets = this.isSpectator
+      ? [...this.runners]
+          .sort((a, b) => {
+            const aHuman = a.state.isRemote || a.state.isPlayer ? 0 : 1;
+            const bHuman = b.state.isRemote || b.state.isPlayer ? 0 : 1;
+            if (aHuman !== bHuman) return aHuman - bHuman;
+            return b.state.roundScore - a.state.roundScore;
+          })
+          .map((r) => ({
+            id: r.state.id,
+            name: r.state.name,
+            isHuman: Boolean(r.state.isRemote || r.state.isPlayer),
+            teamId: r.state.teamId,
+            bodyColor: r.state.appearance.bodyColor,
+            eliminated: r.state.eliminated,
+            finished: r.state.finished,
+            roundScore: r.state.roundScore,
+            score: r.state.cumulativeScore + r.state.roundScore,
+          }))
+      : [];
+
+    const snapshot: HudSnapshot = {
+      phase: this.phase,
+      currentRound: this.currentRoundIdx + 1,
+      totalRounds: this.playlist.length || 1,
+      stageId,
+      timeLeftSec: Math.ceil(this.roundTimeLeft),
+      countdownValue: Math.max(0, Math.ceil(this.phaseTimer)),
+      qualifiedCount: this.qualifiedCount,
+      qualifyQuota: this.qualifyQuota,
+      aliveCount,
+      totalActiveCount: this.runners.length,
+      playerRank: this.isSpectator ? 0 : liveRank,
+      playerFinished: playerState?.finished || false,
+      playerEliminated: playerState?.eliminated || false,
+      playerRoundScore: playerState?.roundScore || 0,
+      playerCumulativeScore: (playerState?.cumulativeScore || 0) + (this.phase === 'playing' ? playerState?.roundScore || 0 : 0),
+      playerTeamId: playerState?.teamId ?? null,
+      diveCooldownRatio: playerRunner ? Math.min(1, playerRunner.diveCooldown / 1.15) : 0,
+      teamStandings: this.computeTeamStandings(),
+      statusBanner: this.statusBanner,
+      isSpectator: this.isSpectator,
+      spectateTargetId: this.spectateTargetId,
+      spectatorTargets,
+    };
+    this.callbacks.onHudUpdate(snapshot);
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('pointermove', this.handlePointerMove);
+    window.removeEventListener('pointerup', this.handlePointerUp);
+    const dom = this.renderer.domElement;
+    dom.removeEventListener('pointerdown', this.handlePointerDown);
+    dom.removeEventListener('webglcontextlost', this.handleContextLost);
+    dom.removeEventListener('webglcontextrestored', this.handleContextRestored);
+
+    this.clearActiveWorld();
+    this.renderer.dispose();
+    if (dom.parentElement) {
+      dom.parentElement.removeChild(dom);
+    }
+  }
+}

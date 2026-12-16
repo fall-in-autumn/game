@@ -1,0 +1,438 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Primitive Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    }
+
+    function isValidClientId(id) {
+      return id is string && id.size() >= 4 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.uid == userId;
+    }
+
+    function isHexColor(val) {
+      return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidPattern(val) {
+      return val is string && val in ['solid', 'twotone', 'stripe', 'star'];
+    }
+
+    function isValidVisor(val) {
+      return val is string && val in ['classic', 'happy', 'cool', 'wink'];
+    }
+
+    function isValidHat(val) {
+      return val is string && val in ['none', 'crown', 'cap', 'antenna', 'halo', 'horns'];
+    }
+
+    function isNonNegInt(val, maxVal) {
+      return val is int && val >= 0 && val <= maxVal;
+    }
+
+    function isValidCoord(val) {
+      return val is number && val >= -500 && val <= 500;
+    }
+
+    function isValidStageList(arr) {
+      return arr is list
+        && arr.size() >= 1
+        && arr.size() <= 7
+        && arr.hasOnly(['obstacle_sprint', 'whirly_seesaw', 'hex_drop', 'jump_sweeper', 'crown_blitz']);
+    }
+
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'bodyColor', 'pattern', 'patternColor',
+          'visorStyle', 'hatType', 'crowns', 'totalScore', 'soloWins',
+          'teamWins', 'matchesPlayed', 'roundsQualified', 'bestRaceMs',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'bodyColor', 'pattern', 'patternColor',
+          'visorStyle', 'hatType', 'crowns', 'totalScore', 'soloWins',
+          'teamWins', 'matchesPlayed', 'roundsQualified', 'bestRaceMs',
+          'createdAt', 'updatedAt'
+        ])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 32
+        && isHexColor(data.bodyColor)
+        && isValidPattern(data.pattern)
+        && isHexColor(data.patternColor)
+        && isValidVisor(data.visorStyle)
+        && isValidHat(data.hatType)
+        && isNonNegInt(data.crowns, 100000)
+        && isNonNegInt(data.totalScore, 100000000)
+        && isNonNegInt(data.soloWins, 100000)
+        && isNonNegInt(data.teamWins, 100000)
+        && isNonNegInt(data.matchesPlayed, 1000000)
+        && isNonNegInt(data.roundsQualified, 10000000)
+        && isNonNegInt(data.bestRaceMs, 600000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'bodyColor', 'hatType', 'crowns',
+          'totalScore', 'teamWins', 'bestRaceMs', 'matchesPlayed',
+          'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'bodyColor', 'hatType', 'crowns',
+          'totalScore', 'teamWins', 'bestRaceMs', 'matchesPlayed',
+          'isPublic', 'createdAt', 'updatedAt'
+        ])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 32
+        && isHexColor(data.bodyColor)
+        && isValidHat(data.hatType)
+        && isNonNegInt(data.crowns, 100000)
+        && isNonNegInt(data.totalScore, 100000000)
+        && isNonNegInt(data.teamWins, 100000)
+        && isNonNegInt(data.bestRaceMs, 600000)
+        && isNonNegInt(data.matchesPlayed, 1000000)
+        && data.isPublic is bool && data.isPublic == true
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMatchRecord(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'mode', 'roundCount', 'placement', 'earnedScore',
+          'wonCrown', 'teamName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'mode', 'roundCount', 'placement', 'earnedScore',
+          'wonCrown', 'teamName', 'createdAt'
+        ])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.mode is string && data.mode in ['solo_knockout', 'team_cumulative']
+        && data.roundCount is int && data.roundCount in [1, 3, 5, 7]
+        && data.placement is int && data.placement >= 1 && data.placement <= 20
+        && isNonNegInt(data.earnedScore, 100000)
+        && data.wonCrown is bool
+        && data.teamName is string && data.teamName.size() <= 32
+        && data.createdAt is timestamp;
+    }
+
+    function isValidClassroomRoom(data, roomCode) {
+      return data.keys().hasAll([
+          'roomCode', 'hostClientId', 'status', 'mode', 'roundCount',
+          'teamCount', 'teamElimination', 'stagePickMode', 'selectedStages',
+          'playlist', 'teacherMode', 'fillWithBots', 'currentRoundIdx',
+          'matchSeed', 'roundSeq', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode', 'hostClientId', 'status', 'mode', 'roundCount',
+          'teamCount', 'teamElimination', 'stagePickMode', 'selectedStages',
+          'playlist', 'teacherMode', 'fillWithBots', 'currentRoundIdx',
+          'matchSeed', 'roundSeq', 'createdAt', 'updatedAt'
+        ])
+        && data.roomCode == roomCode
+        && isValidRoomCode(data.roomCode)
+        && isValidClientId(data.hostClientId)
+        && data.status is string && data.status in ['waiting', 'playing', 'round_result', 'podium', 'closed']
+        && data.mode is string && data.mode in ['solo_knockout', 'team_cumulative']
+        && data.roundCount is int && data.roundCount in [1, 3, 5, 7]
+        && data.teamCount is int && data.teamCount in [2, 4]
+        && data.teamElimination is bool
+        && data.stagePickMode is string && data.stagePickMode in ['random', 'manual']
+        && isValidStageList(data.selectedStages)
+        && isValidStageList(data.playlist)
+        && data.teacherMode is string && data.teacherMode in ['spectator', 'player']
+        && data.fillWithBots is bool
+        && data.currentRoundIdx is int && data.currentRoundIdx >= 0 && data.currentRoundIdx <= 6
+        && data.matchSeed is int && data.matchSeed >= 1 && data.matchSeed <= 9999999
+        && data.roundSeq is int && data.roundSeq >= 0 && data.roundSeq <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClassroomMember(data, roomCode, clientId) {
+      return data.keys().hasAll([
+          'clientId', 'roomCode', 'nickname', 'role',
+          'bodyColor', 'pattern', 'patternColor', 'visorStyle', 'hatType',
+          'teamId', 'kicked', 'x', 'y', 'z', 'yaw', 'vx', 'vz',
+          'grounded', 'diving', 'tumbling', 'finished', 'eliminated',
+          'roundScore', 'cumulativeScore', 'finishTimeMs', 'joinedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'clientId', 'roomCode', 'nickname', 'role',
+          'bodyColor', 'pattern', 'patternColor', 'visorStyle', 'hatType',
+          'teamId', 'kicked', 'x', 'y', 'z', 'yaw', 'vx', 'vz',
+          'grounded', 'diving', 'tumbling', 'finished', 'eliminated',
+          'roundScore', 'cumulativeScore', 'finishTimeMs', 'joinedAt', 'updatedAt'
+        ])
+        && data.clientId == clientId
+        && isValidClientId(data.clientId)
+        && data.roomCode == roomCode
+        && isValidRoomCode(data.roomCode)
+        && data.nickname is string && data.nickname.size() >= 1 && data.nickname.size() <= 24
+        && data.role is string && data.role in ['teacher', 'student']
+        && isHexColor(data.bodyColor)
+        && isValidPattern(data.pattern)
+        && isHexColor(data.patternColor)
+        && isValidVisor(data.visorStyle)
+        && isValidHat(data.hatType)
+        && data.teamId is int && data.teamId >= -1 && data.teamId <= 3
+        && data.kicked is bool
+        && isValidCoord(data.x)
+        && isValidCoord(data.y)
+        && isValidCoord(data.z)
+        && data.yaw is number && data.yaw >= -100 && data.yaw <= 100
+        && data.vx is number && data.vx >= -100 && data.vx <= 100
+        && data.vz is number && data.vz >= -100 && data.vz <= 100
+        && data.grounded is bool
+        && data.diving is bool
+        && data.tumbling is bool
+        && data.finished is bool
+        && data.eliminated is bool
+        && isNonNegInt(data.roundScore, 100000)
+        && isNonNegInt(data.cumulativeScore, 1000000)
+        && isNonNegInt(data.finishTimeMs, 600000)
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. Private User Profile Collection
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().crowns == 0
+        && incoming().totalScore == 0
+        && incoming().soloWins == 0
+        && incoming().teamWins == 0
+        && incoming().matchesPlayed == 0
+        && incoming().roundsQualified == 0
+        && existsAfter(/databases/$(database)/documents/leaderboard/$(userId));
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'bodyColor', 'pattern', 'patternColor', 'visorStyle', 'hatType', 'updatedAt'
+          ])
+          ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'crowns', 'totalScore', 'soloWins', 'teamWins', 'matchesPlayed',
+              'roundsQualified', 'bestRaceMs', 'updatedAt'
+            ])
+            && incoming().matchesPlayed == existing().matchesPlayed + 1
+            && incoming().crowns >= existing().crowns
+            && incoming().crowns <= existing().crowns + 1
+            && incoming().soloWins >= existing().soloWins
+            && incoming().soloWins <= existing().soloWins + 1
+            && incoming().teamWins >= existing().teamWins
+            && incoming().teamWins <= existing().teamWins + 1
+            && incoming().totalScore >= existing().totalScore
+            && incoming().totalScore <= existing().totalScore + 100000
+          )
+        );
+
+      allow delete: if false;
+
+      // 2. Private Match History Subcollection
+      match /matches/{matchId} {
+        allow get: if isValidId(userId) && isValidId(matchId) && isVerifiedOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isVerifiedOwner(userId)
+          && resource.data.uid == request.auth.uid
+          && request.query.limit <= 50
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(matchId)
+          && isValidMatchRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update, delete: if false;
+      }
+    }
+
+    // 3. Public Non-PII Leaderboard Collection
+    match /leaderboard/{userId} {
+      allow get: if isValidId(userId) && resource.data.isPublic == true;
+
+      allow list: if resource.data.isPublic == true
+        && request.query.limit <= 50;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidLeaderboardEntry(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().crowns == 0
+        && incoming().totalScore == 0
+        && incoming().teamWins == 0
+        && incoming().matchesPlayed == 0
+        && existsAfter(/databases/$(database)/documents/users/$(userId));
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidLeaderboardEntry(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'bodyColor', 'hatType', 'updatedAt'
+          ])
+          ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'crowns', 'totalScore', 'teamWins', 'bestRaceMs', 'matchesPlayed', 'updatedAt'
+            ])
+            && incoming().matchesPlayed == existing().matchesPlayed + 1
+            && incoming().crowns >= existing().crowns
+            && incoming().crowns <= existing().crowns + 1
+            && incoming().teamWins >= existing().teamWins
+            && incoming().teamWins <= existing().teamWins + 1
+            && incoming().totalScore >= existing().totalScore
+            && incoming().totalScore <= existing().totalScore + 100000
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 4. Classroom Rooms (Static-host compatible real-time Teacher/Student rooms)
+    match /rooms/{roomCode} {
+      allow get: if isValidRoomCode(roomCode);
+      allow list: if false;
+
+      allow create: if isValidRoomCode(roomCode)
+        && isValidClassroomRoom(incoming(), roomCode)
+        && incoming().status == 'waiting'
+        && incoming().currentRoundIdx == 0
+        && incoming().roundSeq == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidRoomCode(roomCode)
+        && isValidClassroomRoom(incoming(), roomCode)
+        && existing().status != 'closed'
+        && incoming().roomCode == existing().roomCode
+        && incoming().hostClientId == existing().hostClientId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Update Room Match Settings & Teacher Mode
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'mode', 'roundCount', 'teamCount', 'teamElimination',
+            'stagePickMode', 'selectedStages', 'playlist',
+            'teacherMode', 'fillWithBots', 'updatedAt'
+          ])
+          ||
+          // Action 2: Start / Advance Round / Podium / Return Waiting / Close
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'playlist', 'currentRoundIdx', 'matchSeed', 'roundSeq', 'updatedAt'
+          ])
+        );
+
+      allow delete: if false;
+
+      // 5. Classroom Room Members Subcollection (Master Gate enforced)
+      match /members/{clientId} {
+        allow get: if isValidRoomCode(roomCode)
+          && isValidClientId(clientId)
+          && exists(/databases/$(database)/documents/rooms/$(roomCode));
+
+        allow list: if isValidRoomCode(roomCode)
+          && resource.data.roomCode == roomCode
+          && request.query.limit <= 32
+          && exists(/databases/$(database)/documents/rooms/$(roomCode));
+
+        allow create: if isValidRoomCode(roomCode)
+          && isValidClientId(clientId)
+          && isValidClassroomMember(incoming(), roomCode, clientId)
+          && incoming().kicked == false
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomCode))
+          && get(/databases/$(database)/documents/rooms/$(roomCode)).data.status == 'waiting';
+
+        allow update: if isValidRoomCode(roomCode)
+          && isValidClientId(clientId)
+          && isValidClassroomMember(incoming(), roomCode, clientId)
+          && incoming().clientId == existing().clientId
+          && incoming().roomCode == existing().roomCode
+          && incoming().role == existing().role
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomCode))
+          && (
+            // Action 1: Update Nickname / Avatar Appearance
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'nickname', 'bodyColor', 'pattern', 'patternColor', 'visorStyle', 'hatType', 'updatedAt'
+            ])
+            ||
+            // Action 2: Live Match Motion & Score Progress Update
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'x', 'y', 'z', 'yaw', 'vx', 'vz',
+              'grounded', 'diving', 'tumbling',
+              'finished', 'eliminated', 'roundScore', 'cumulativeScore', 'finishTimeMs', 'updatedAt'
+            ])
+            ||
+            // Action 3: Host Assign Team / Reset Round / Kick Member
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'teamId', 'kicked', 'finished', 'eliminated', 'roundScore', 'cumulativeScore', 'finishTimeMs', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isValidRoomCode(roomCode)
+          && isValidClientId(clientId)
+          && exists(/databases/$(database)/documents/rooms/$(roomCode));
+      }
+    }
+  }
+}

@@ -1,0 +1,845 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import { LogOut, Volume2, VolumeX } from 'lucide-react';
+import {
+  auth,
+  loadOrCreateUserProfile,
+  recordMatchOutcome,
+  sanitizeAppearance,
+  sanitizeDisplayName,
+  saveUserCustomization,
+  signInWithGoogle,
+  signOutAccount,
+} from './firebase';
+import { soundEngine } from './game/audio';
+import { TumbleGameEngine } from './game/engine';
+import { ClassroomRoomClient } from './game/roomClient';
+import { RoomMatchSettings, RoomSnapshot } from './game/roomTypes';
+import {
+  CharacterAppearance,
+  DEFAULT_APPEARANCE,
+  DEFAULT_MATCH_CONFIG,
+  GamePhase,
+  HudSnapshot,
+  RoundSummary,
+  TEAMS,
+  UserProfileDoc,
+} from './game/types';
+import { ClassroomPanel } from './components/ClassroomPanel';
+import { ControlsModal } from './components/ControlsModal';
+import { GameHud } from './components/GameHud';
+import { LeaderboardModal } from './components/LeaderboardModal';
+import { RoundResultOverlay } from './components/RoundResultOverlay';
+import { WardrobeModal } from './components/WardrobeModal';
+
+const LOCAL_STORAGE_KEY = 'tumble_royale_guest_v1';
+
+interface GuestStore {
+  displayName: string;
+  appearance: CharacterAppearance;
+  crowns: number;
+  totalScore: number;
+  soloWins: number;
+  teamWins: number;
+  matchesPlayed: number;
+  bestRaceMs: number;
+}
+
+type PortalType = 'teacher' | 'student';
+
+interface PortalRoute {
+  portal: PortalType;
+  initialCode: string;
+}
+
+function parsePortalRoute(): PortalRoute {
+  const pathname = window.location.pathname.toLowerCase();
+  const params = new URLSearchParams(window.location.search);
+  const hash = window.location.hash || '';
+  const hashQueryIdx = hash.indexOf('?');
+  const hashParams =
+    hashQueryIdx >= 0 ? new URLSearchParams(hash.slice(hashQueryIdx + 1)) : null;
+
+  const rawCode = params.get('code') || hashParams?.get('code') || '';
+  const queryCode = rawCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  const roleParam = (params.get('role') || hashParams?.get('role') || '').toLowerCase();
+  const hashPath = (hashQueryIdx >= 0 ? hash.slice(0, hashQueryIdx) : hash).toLowerCase();
+
+  if (
+    roleParam === 'student' ||
+    pathname.startsWith('/student') ||
+    hashPath.startsWith('#/student')
+  ) {
+    return { portal: 'student', initialCode: queryCode };
+  }
+  const joinMatch = pathname.match(/^\/join\/([a-z0-9]{4,8})/i);
+  if (joinMatch) {
+    return { portal: 'student', initialCode: joinMatch[1].toUpperCase().slice(0, 6) };
+  }
+  if (pathname === '/join' || hashPath.startsWith('#/join')) {
+    return { portal: 'student', initialCode: queryCode };
+  }
+  return { portal: 'teacher', initialCode: '' };
+}
+
+function loadGuestStore(): GuestStore {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        displayName: sanitizeDisplayName(String(parsed.displayName || '텀블 러너')),
+        appearance: sanitizeAppearance(parsed.appearance || {}),
+        crowns: Number(parsed.crowns) || 0,
+        totalScore: Number(parsed.totalScore) || 0,
+        soloWins: Number(parsed.soloWins) || 0,
+        teamWins: Number(parsed.teamWins) || 0,
+        matchesPlayed: Number(parsed.matchesPlayed) || 0,
+        bestRaceMs: Number(parsed.bestRaceMs) || 0,
+      };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return {
+    displayName: '텀블 러너',
+    appearance: { ...DEFAULT_APPEARANCE },
+    crowns: 0,
+    totalScore: 0,
+    soloWins: 0,
+    teamWins: 0,
+    matchesPlayed: 0,
+    bestRaceMs: 0,
+  };
+}
+
+function saveGuestStore(store: GuestStore): void {
+  try {
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export default function App() {
+  const canvasMountRef = useRef<HTMLDivElement | null>(null);
+  const engineRef = useRef<TumbleGameEngine | null>(null);
+  const roomClientRef = useRef<ClassroomRoomClient | null>(null);
+
+  const [routeState, setRouteState] = useState<PortalRoute>(() => parsePortalRoute());
+  const [guestStore, setGuestStore] = useState<GuestStore>(() => loadGuestStore());
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [profile, setProfile] = useState<UserProfileDoc | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [teacherDraftSettings, setTeacherDraftSettings] = useState<RoomMatchSettings>({
+    ...DEFAULT_MATCH_CONFIG,
+    teacherMode: 'spectator',
+    fillWithBots: true,
+  });
+  const [room, setRoom] = useState<RoomSnapshot | null>(null);
+  const [myClientId, setMyClientId] = useState<string | null>(null);
+  const [roomConnected, setRoomConnected] = useState(false);
+  const [roomError, setRoomError] = useState<string | null>(null);
+
+  const [phase, setPhase] = useState<GamePhase>('lobby');
+  const [hud, setHud] = useState<HudSnapshot | null>(null);
+  const [roundSummary, setRoundSummary] = useState<RoundSummary | null>(null);
+
+  const [activeModal, setActiveModal] = useState<
+    'none' | 'wardrobe' | 'leaderboard' | 'history' | 'controls'
+  >('none');
+  const [muted, setMuted] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [syncingResult, setSyncingResult] = useState(false);
+  const [webglLost, setWebglLost] = useState(false);
+
+  const profileRef = useRef<UserProfileDoc | null>(null);
+  const guestRef = useRef<GuestStore>(guestStore);
+  const roomRef = useRef<RoomSnapshot | null>(null);
+  const myClientIdRef = useRef<string | null>(null);
+  const phaseRef = useRef<GamePhase>('lobby');
+  const matchBestRaceMsRef = useRef<number | null>(null);
+  const matchRoundsQualifiedRef = useRef<number>(0);
+
+  useEffect(() => {
+    profileRef.current = profile;
+  }, [profile]);
+
+  useEffect(() => {
+    guestRef.current = guestStore;
+  }, [guestStore]);
+
+  useEffect(() => {
+    roomRef.current = room;
+  }, [room]);
+
+  useEffect(() => {
+    myClientIdRef.current = myClientId;
+  }, [myClientId]);
+
+  useEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
+
+  // Listen to browser navigation between /teacher and /student
+  useEffect(() => {
+    const handlePopState = () => {
+      setRouteState(parsePortalRoute());
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const currentAppearance: CharacterAppearance = profile
+    ? {
+        bodyColor: profile.bodyColor,
+        pattern: profile.pattern,
+        patternColor: profile.patternColor,
+        visorStyle: profile.visorStyle,
+        hatType: profile.hatType,
+      }
+    : guestStore.appearance;
+
+  const currentDisplayName = profile ? profile.displayName : guestStore.displayName;
+  const isRoomHost = Boolean(room && myClientId && room.hostClientId === myClientId);
+  const portal = routeState.portal;
+
+  // Firebase Auth subscription
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (nextUser) {
+        try {
+          const loaded = await loadOrCreateUserProfile(nextUser, guestRef.current.appearance);
+          setProfile(loaded);
+          engineRef.current?.updatePlayerProfile(
+            {
+              bodyColor: loaded.bodyColor,
+              pattern: loaded.pattern,
+              patternColor: loaded.patternColor,
+              visorStyle: loaded.visorStyle,
+              hatType: loaded.hatType,
+            },
+            loaded.displayName
+          );
+        } catch (err) {
+          console.error('Failed to load user profile:', err);
+          setAuthError('프로필 동기화에 실패했습니다. 다시 시도해 주세요.');
+        }
+      } else {
+        setProfile(null);
+        engineRef.current?.updatePlayerProfile(
+          guestRef.current.appearance,
+          guestRef.current.displayName
+        );
+      }
+    });
+    return unsub;
+  }, []);
+
+  // Classroom WebSocket Room Client lifecycle
+  useEffect(() => {
+    const client = new ClassroomRoomClient({
+      onJoined: (clientId, nextRoom) => {
+        myClientIdRef.current = clientId;
+        roomRef.current = nextRoom;
+        setMyClientId(clientId);
+        setRoom(nextRoom);
+        setRoomError(null);
+      },
+      onState: (nextRoom) => {
+        roomRef.current = nextRoom;
+        setRoom(nextRoom);
+        if (nextRoom.status === 'waiting' && phaseRef.current !== 'lobby') {
+          setRoundSummary(null);
+          engineRef.current?.enterLobby();
+        }
+      },
+      onGameStart: (nextRoom) => {
+        roomRef.current = nextRoom;
+        setRoom(nextRoom);
+        setActiveModal('none');
+        setRoundSummary(null);
+        matchBestRaceMsRef.current = null;
+        matchRoundsQualifiedRef.current = 0;
+        engineRef.current?.startRoomTournament(nextRoom, myClientIdRef.current || '');
+      },
+      onRoundAdvance: (nextRoom) => {
+        roomRef.current = nextRoom;
+        setRoom(nextRoom);
+        setRoundSummary(null);
+        engineRef.current?.syncRoundFromRoom(nextRoom.currentRoundIdx);
+      },
+      onPodiumOpen: (nextRoom) => {
+        roomRef.current = nextRoom;
+        setRoom(nextRoom);
+        engineRef.current?.enterPodium();
+      },
+      onMotions: (motions) => {
+        engineRef.current?.applyRemoteMotions(motions);
+      },
+      onClosed: (reason) => {
+        roomRef.current = null;
+        myClientIdRef.current = null;
+        setRoom(null);
+        setMyClientId(null);
+        setRoundSummary(null);
+        setRoomError(reason);
+        engineRef.current?.enterLobby();
+      },
+      onError: (message) => {
+        setRoomError(message);
+      },
+      onConnectionChange: (connected) => {
+        setRoomConnected(connected);
+      },
+    });
+    client.connect();
+    roomClientRef.current = client;
+
+    return () => {
+      client.dispose();
+      roomClientRef.current = null;
+    };
+  }, []);
+
+  // Mount Three.js 3D Engine ONCE in isolated container
+  useEffect(() => {
+    const mount = canvasMountRef.current;
+    if (!mount) return;
+
+    const engine = new TumbleGameEngine(
+      mount,
+      guestRef.current.appearance,
+      guestRef.current.displayName,
+      {
+        onHudUpdate: (snapshot) => {
+          setHud(snapshot);
+        },
+        onPhaseChange: (nextPhase) => {
+          setPhase(nextPhase);
+        },
+        onLocalMotion: (motion) => {
+          if (roomRef.current) {
+            roomClientRef.current?.sendMotion(motion);
+          }
+        },
+        onRoundComplete: (summary) => {
+          if (summary.playerQualified) {
+            matchRoundsQualifiedRef.current += 1;
+          }
+          if (
+            summary.bestRaceMsInRound &&
+            summary.bestRaceMsInRound > 0 &&
+            (matchBestRaceMsRef.current === null ||
+              summary.bestRaceMsInRound < matchBestRaceMsRef.current)
+          ) {
+            matchBestRaceMsRef.current = summary.bestRaceMsInRound;
+          }
+          setRoundSummary(summary);
+          if (
+            roomRef.current &&
+            myClientIdRef.current &&
+            roomRef.current.hostClientId === myClientIdRef.current
+          ) {
+            roomClientRef.current?.notifyRoundFinished(summary.roundIndex);
+          }
+        },
+        onMatchComplete: async (summary) => {
+          const bestMs = matchBestRaceMsRef.current;
+          const qualifiedDelta = matchRoundsQualifiedRef.current;
+          const playerPart = summary.participants.find((p) => p.isPlayer);
+          const teamName =
+            playerPart?.teamId !== null && playerPart?.teamId !== undefined && TEAMS[playerPart.teamId]
+              ? TEAMS[playerPart.teamId].name
+              : '개인전';
+
+          const activeProfile = profileRef.current;
+          if (activeProfile) {
+            setSyncingResult(true);
+            try {
+              const updated = await recordMatchOutcome({
+                profile: activeProfile,
+                mode: summary.mode,
+                roundCount: summary.totalRounds,
+                placement: summary.playerRank,
+                earnedScore: summary.playerCumulativeScore,
+                wonCrown: summary.playerWonCrown,
+                roundsQualifiedDelta: qualifiedDelta,
+                bestRaceMsInMatch: bestMs,
+                teamName,
+              });
+              setProfile(updated);
+            } catch (err) {
+              console.error('Failed to sync match result:', err);
+            } finally {
+              setSyncingResult(false);
+            }
+          } else {
+            const prev = guestRef.current;
+            const nextGuest: GuestStore = {
+              ...prev,
+              crowns: prev.crowns + (summary.playerWonCrown ? 1 : 0),
+              totalScore: prev.totalScore + summary.playerCumulativeScore,
+              soloWins: prev.soloWins + (summary.playerWonCrown && summary.mode === 'solo_knockout' ? 1 : 0),
+              teamWins: prev.teamWins + (summary.playerWonCrown && summary.mode === 'team_cumulative' ? 1 : 0),
+              matchesPlayed: prev.matchesPlayed + 1,
+              bestRaceMs:
+                bestMs && bestMs > 0
+                  ? prev.bestRaceMs === 0
+                    ? bestMs
+                    : Math.min(prev.bestRaceMs, bestMs)
+                  : prev.bestRaceMs,
+            };
+            saveGuestStore(nextGuest);
+            setGuestStore(nextGuest);
+          }
+        },
+        onWebglContextLost: () => setWebglLost(true),
+      }
+    );
+
+    engineRef.current = engine;
+    return () => {
+      engine.dispose();
+      engineRef.current = null;
+    };
+  }, []);
+
+  const handleSignIn = async () => {
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (!msg.includes('popup-closed-by-user')) {
+        setAuthError('Google 로그인을 완료하지 못했습니다.');
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    soundEngine.playClick();
+    await signOutAccount();
+  };
+
+  const handleNavigatePortal = useCallback((nextPortal: PortalType) => {
+    if (roomRef.current) {
+      roomClientRef.current?.leaveRoom();
+      roomRef.current = null;
+      myClientIdRef.current = null;
+      setRoom(null);
+      setMyClientId(null);
+    }
+    setRoomError(null);
+    const cleanPath = window.location.pathname.replace(
+      /\/(student|teacher|join(\/[^/]*)?)\/?$/i,
+      '/'
+    );
+    const basePath = cleanPath.endsWith('/') ? cleanPath : `${cleanPath}/`;
+    const nextUrl = nextPortal === 'student' ? `${basePath}?role=student` : basePath;
+    window.history.pushState({}, '', nextUrl);
+    setRouteState({ portal: nextPortal, initialCode: '' });
+  }, []);
+
+  const handleBackToLobby = useCallback(() => {
+    soundEngine.playClick();
+    setRoundSummary(null);
+    if (roomRef.current) {
+      if (myClientIdRef.current && roomRef.current.hostClientId === myClientIdRef.current) {
+        roomClientRef.current?.returnWaiting();
+      } else {
+        roomClientRef.current?.leaveRoom();
+        roomRef.current = null;
+        myClientIdRef.current = null;
+        setRoom(null);
+        setMyClientId(null);
+      }
+    }
+    engineRef.current?.enterLobby();
+  }, []);
+
+  const handleNextRound = useCallback(() => {
+    soundEngine.playClick();
+    setRoundSummary(null);
+    if (roomRef.current && myClientIdRef.current === roomRef.current.hostClientId) {
+      roomClientRef.current?.nextRound();
+    }
+  }, []);
+
+  const handleShowPodium = useCallback(() => {
+    soundEngine.playClick();
+    if (roomRef.current && myClientIdRef.current === roomRef.current.hostClientId) {
+      roomClientRef.current?.showPodium();
+    }
+  }, []);
+
+  const handleRematch = useCallback(() => {
+    soundEngine.playClick();
+    if (roomRef.current && myClientIdRef.current === roomRef.current.hostClientId) {
+      roomClientRef.current?.startGame();
+    }
+  }, []);
+
+  const handleCreateRoom = useCallback(
+    (nickname: string, settings: RoomMatchSettings) => {
+      if (routeState.portal !== 'teacher') return;
+      setRoomError(null);
+      const cleanName = sanitizeDisplayName(nickname);
+      roomClientRef.current?.createRoom(cleanName, currentAppearance, settings);
+    },
+    [currentAppearance, routeState.portal]
+  );
+
+  const handleJoinRoom = useCallback(
+    (roomCode: string, nickname: string) => {
+      setRoomError(null);
+      const cleanName = sanitizeDisplayName(nickname);
+      if (!profileRef.current) {
+        const nextGuest = { ...guestRef.current, displayName: cleanName };
+        saveGuestStore(nextGuest);
+        setGuestStore(nextGuest);
+        engineRef.current?.updatePlayerProfile(nextGuest.appearance, cleanName);
+      }
+      roomClientRef.current?.joinRoom(roomCode, cleanName, currentAppearance);
+    },
+    [currentAppearance]
+  );
+
+  const handleLeaveRoom = useCallback(() => {
+    roomClientRef.current?.leaveRoom();
+    roomRef.current = null;
+    myClientIdRef.current = null;
+    setRoom(null);
+    setMyClientId(null);
+    setRoomError(null);
+  }, []);
+
+  const handleUpdateRoomSettings = useCallback((settings: RoomMatchSettings) => {
+    setTeacherDraftSettings(settings);
+    roomClientRef.current?.updateSettings(settings);
+  }, []);
+
+  const handleUpdateRoomNickname = useCallback(
+    (nickname: string) => {
+      const cleanName = sanitizeDisplayName(nickname);
+      if (!profileRef.current) {
+        const nextGuest = { ...guestRef.current, displayName: cleanName };
+        saveGuestStore(nextGuest);
+        setGuestStore(nextGuest);
+      }
+      engineRef.current?.updatePlayerProfile(currentAppearance, cleanName);
+      roomClientRef.current?.updateProfile(cleanName, currentAppearance);
+    },
+    [currentAppearance]
+  );
+
+  const handleWardrobeLive = useCallback((app: CharacterAppearance, name: string) => {
+    engineRef.current?.updatePlayerProfile(app, name);
+  }, []);
+
+  const handleWardrobeSave = useCallback(
+    async (app: CharacterAppearance, name: string) => {
+      const cleanName = sanitizeDisplayName(name);
+      const cleanApp = sanitizeAppearance(app);
+      setSavingProfile(true);
+      try {
+        if (profile) {
+          await saveUserCustomization(profile.uid, cleanName, cleanApp);
+          setProfile((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  displayName: cleanName,
+                  ...cleanApp,
+                }
+              : prev
+          );
+        } else {
+          const nextGuest: GuestStore = {
+            ...guestRef.current,
+            displayName: cleanName,
+            appearance: cleanApp,
+          };
+          saveGuestStore(nextGuest);
+          setGuestStore(nextGuest);
+        }
+        engineRef.current?.updatePlayerProfile(cleanApp, cleanName);
+        if (roomRef.current) {
+          roomClientRef.current?.updateProfile(cleanName, cleanApp);
+        }
+      } finally {
+        setSavingProfile(false);
+      }
+    },
+    [profile]
+  );
+
+  const toggleMute = () => {
+    const next = !muted;
+    setMuted(next);
+    soundEngine.setMuted(next);
+  };
+
+  const isLobby = phase === 'lobby';
+  const isInMatch = phase === 'intro' || phase === 'countdown' || phase === 'playing';
+  const isResultOrPodium = (phase === 'round_result' || phase === 'podium') && roundSummary !== null;
+
+  return (
+    <div className="relative h-screen w-screen overflow-hidden bg-slate-950">
+      {/* Dedicated Isolated 3D WebGL Canvas Mount */}
+      <div ref={canvasMountRef} className="fixed inset-0 h-full w-full" />
+
+      {/* WebGL Context Lost Graceful Fallback */}
+      {webglLost && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-6">
+          <div className="hud-panel-strong max-w-md rounded-2xl p-6 text-center">
+            <h2 className="font-display text-lg font-bold text-white">3D 그래픽 컨텍스트가 중단되었습니다</h2>
+            <p className="mt-2 text-xs text-slate-300">페이지를 새로고침하면 3D 경기장을 다시 불러옵니다.</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-4 rounded-xl bg-amber-500 px-5 py-2 text-xs font-bold text-slate-950"
+            >
+              다시 불러오기
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Lobby Top Bar: Strict 3-Zone Contract */}
+      {isLobby && (
+        <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-8 px-5 py-4 sm:px-8">
+          {/* Zone 1: Single-line Brand Wordmark + Portal Label */}
+          <div className="hud-panel pointer-events-auto flex items-center gap-2.5 rounded-xl px-4 py-2">
+            <span className="font-display text-lg font-black tracking-tight text-white whitespace-nowrap shrink-0">
+              텀블 로얄
+            </span>
+            <span className="text-slate-500" aria-hidden="true">·</span>
+            <span
+              className={`text-xs font-extrabold whitespace-nowrap shrink-0 ${
+                portal === 'teacher' ? 'text-amber-400' : 'text-sky-400'
+              }`}
+            >
+              {portal === 'teacher' ? '교사' : '학생'}
+            </span>
+          </div>
+
+          {/* Zone 2: 4 Clean Single-Line Nav Links + Sound Toggle */}
+          <nav className="hud-panel pointer-events-auto hidden items-center gap-6 rounded-xl px-5 py-2.5 text-sm font-semibold text-slate-200 md:flex">
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                setActiveModal('wardrobe');
+              }}
+              className="transition-colors hover:text-amber-400 whitespace-nowrap shrink-0"
+            >
+              옷장
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                setActiveModal('leaderboard');
+              }}
+              className="transition-colors hover:text-amber-400 whitespace-nowrap shrink-0"
+            >
+              리더보드
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                setActiveModal('history');
+              }}
+              className="transition-colors hover:text-amber-400 whitespace-nowrap shrink-0"
+            >
+              내 전적
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                setActiveModal('controls');
+              }}
+              className="transition-colors hover:text-amber-400 whitespace-nowrap shrink-0"
+            >
+              조작법
+            </button>
+            <button
+              type="button"
+              onClick={toggleMute}
+              aria-label={muted ? '소리 켜기' : '음소거'}
+              className="text-slate-400 transition-colors hover:text-white"
+            >
+              {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+            </button>
+          </nav>
+
+          {/* Zone 3: Single Primary Account Action */}
+          <div className="pointer-events-auto flex items-center gap-2 shrink-0">
+            {!authReady ? (
+              <div className="hud-panel rounded-xl px-4 py-2 text-xs text-slate-300">연결 중...</div>
+            ) : user ? (
+              <div className="hud-panel flex items-center gap-3 rounded-xl px-4 py-2">
+                <span className="max-w-[140px] truncate text-xs font-bold text-white">
+                  {currentDisplayName}
+                </span>
+                <span className="font-mono-num text-xs font-bold text-amber-400">
+                  {profile?.crowns ?? 0} 크라운
+                </span>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  title="로그아웃"
+                  aria-label="로그아웃"
+                  className="text-slate-400 transition-colors hover:text-rose-400"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={authLoading}
+                onClick={handleSignIn}
+                className="rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-bold text-white border border-white/15 transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                {authLoading ? '로그인 중...' : 'Google 로그인'}
+              </button>
+            )}
+          </div>
+        </header>
+      )}
+
+      {/* Mobile Secondary Quick Nav Strip (Only < md in Lobby) */}
+      {isLobby && (
+        <div className="pointer-events-auto fixed inset-x-0 top-16 z-20 flex justify-center px-4 md:hidden">
+          <div className="hud-panel flex items-center gap-4 rounded-xl px-4 py-1.5 text-xs font-semibold text-slate-200">
+            <button type="button" onClick={() => setActiveModal('wardrobe')}>
+              옷장
+            </button>
+            <button type="button" onClick={() => setActiveModal('leaderboard')}>
+              리더보드
+            </button>
+            <button type="button" onClick={() => setActiveModal('history')}>
+              내 전적
+            </button>
+            <button type="button" onClick={() => setActiveModal('controls')}>
+              조작법
+            </button>
+            <button type="button" onClick={toggleMute} aria-label="음소거 전환">
+              {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Auth Error Toast */}
+      {authError && (
+        <div className="pointer-events-auto fixed left-1/2 top-20 z-50 -translate-x-1/2 rounded-xl border border-rose-500/40 bg-slate-900 px-4 py-2 text-xs text-rose-200 shadow-lg">
+          {authError}
+          <button
+            type="button"
+            onClick={() => setAuthError(null)}
+            className="ml-3 font-bold text-white"
+          >
+            닫기
+          </button>
+        </div>
+      )}
+
+      {/* Room-Gated Entry Panel (Teacher Create Room by default on / & /teacher; Student Join Only on /student) */}
+      {isLobby && activeModal !== 'wardrobe' && (
+        <ClassroomPanel
+          portal={portal}
+          initialRoomCode={routeState.initialCode}
+          room={room}
+          myClientId={myClientId}
+          connected={roomConnected}
+          roomError={roomError}
+          defaultNickname={
+            portal === 'teacher'
+              ? profile?.displayName || '선생님'
+              : currentDisplayName
+          }
+          teacherDraftSettings={teacherDraftSettings}
+          onChangeTeacherDraft={setTeacherDraftSettings}
+          onCreateRoom={handleCreateRoom}
+          onJoinRoom={handleJoinRoom}
+          onLeaveRoom={handleLeaveRoom}
+          onUpdateSettings={handleUpdateRoomSettings}
+          onUpdateNickname={handleUpdateRoomNickname}
+          onKickMember={(cid) => roomClientRef.current?.kickMember(cid)}
+          onStartGame={() => roomClientRef.current?.startGame()}
+          onOpenWardrobe={() => setActiveModal('wardrobe')}
+          onNavigatePortal={handleNavigatePortal}
+          onClearError={() => setRoomError(null)}
+        />
+      )}
+
+      {/* In-Game HUD */}
+      {isInMatch && hud && (
+        <GameHud
+          hud={hud}
+          roomCode={room?.roomCode || null}
+          onExitMatch={handleBackToLobby}
+          onTouchMove={(x, z) => engineRef.current?.setTouchInput(x, z)}
+          onJump={() => engineRef.current?.triggerPlayerJump()}
+          onDive={() => engineRef.current?.triggerPlayerDive()}
+          onSelectSpectateTarget={(id) => engineRef.current?.setSpectateTarget(id)}
+        />
+      )}
+
+      {/* Round Result & Final Podium Overlay */}
+      {isResultOrPodium && roundSummary && (
+        <RoundResultOverlay
+          phase={phase}
+          summary={roundSummary}
+          syncingResult={syncingResult}
+          isRoomMode={Boolean(room)}
+          isRoomHost={isRoomHost}
+          isSpectator={Boolean(hud?.isSpectator)}
+          onNextRound={handleNextRound}
+          onShowPodium={handleShowPodium}
+          onRematch={handleRematch}
+          onBackToLobby={handleBackToLobby}
+        />
+      )}
+
+      {/* Modals */}
+      {activeModal === 'wardrobe' && isLobby && (
+        <WardrobeModal
+          appearance={currentAppearance}
+          displayName={currentDisplayName}
+          isSignedIn={Boolean(user)}
+          saving={savingProfile}
+          onChangeLive={handleWardrobeLive}
+          onSave={handleWardrobeSave}
+          onClose={() => setActiveModal('none')}
+        />
+      )}
+
+      {(activeModal === 'leaderboard' || activeModal === 'history') && (
+        <LeaderboardModal
+          initialTab={activeModal === 'history' ? 'history' : 'leaderboard'}
+          currentUserId={user?.uid || null}
+          profile={profile}
+          localStats={guestStore}
+          onSignIn={handleSignIn}
+          onClose={() => setActiveModal('none')}
+        />
+      )}
+
+      {activeModal === 'controls' && <ControlsModal onClose={() => setActiveModal('none')} />}
+    </div>
+  );
+}

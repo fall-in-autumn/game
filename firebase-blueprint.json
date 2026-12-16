@@ -1,0 +1,463 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated player account storing character customization and career statistics.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "bodyColor": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "pattern": {
+          "type": "string",
+          "enum": ["solid", "twotone", "stripe", "star"]
+        },
+        "patternColor": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "visorStyle": {
+          "type": "string",
+          "enum": ["classic", "happy", "cool", "wink"]
+        },
+        "hatType": {
+          "type": "string",
+          "enum": ["none", "crown", "cap", "antenna", "halo", "horns"]
+        },
+        "crowns": {
+          "type": "integer",
+          "description": "Total tournament crowns earned"
+        },
+        "totalScore": {
+          "type": "integer",
+          "description": "Cumulative career points"
+        },
+        "soloWins": {
+          "type": "integer",
+          "description": "Total solo knockout wins"
+        },
+        "teamWins": {
+          "type": "integer",
+          "description": "Total team mode wins"
+        },
+        "matchesPlayed": {
+          "type": "integer",
+          "description": "Total matches finished"
+        },
+        "roundsQualified": {
+          "type": "integer",
+          "description": "Total rounds qualified"
+        },
+        "bestRaceMs": {
+          "type": "integer",
+          "description": "Fastest race finish time in milliseconds (0 if unset)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "bodyColor",
+        "pattern",
+        "patternColor",
+        "visorStyle",
+        "hatType",
+        "crowns",
+        "totalScore",
+        "soloWins",
+        "teamWins",
+        "matchesPlayed",
+        "roundsQualified",
+        "bestRaceMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Publicly readable leaderboard projection containing non-PII player stats.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "bodyColor": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "hatType": {
+          "type": "string",
+          "enum": ["none", "crown", "cap", "antenna", "halo", "horns"]
+        },
+        "crowns": {
+          "type": "integer"
+        },
+        "totalScore": {
+          "type": "integer"
+        },
+        "teamWins": {
+          "type": "integer"
+        },
+        "bestRaceMs": {
+          "type": "integer"
+        },
+        "matchesPlayed": {
+          "type": "integer"
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "bodyColor",
+        "hatType",
+        "crowns",
+        "totalScore",
+        "teamWins",
+        "bestRaceMs",
+        "matchesPlayed",
+        "isPublic",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MatchRecord": {
+      "title": "MatchRecord",
+      "description": "Immutable match history record stored under a player's profile.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["solo_knockout", "team_cumulative"]
+        },
+        "roundCount": {
+          "type": "integer"
+        },
+        "placement": {
+          "type": "integer"
+        },
+        "earnedScore": {
+          "type": "integer"
+        },
+        "wonCrown": {
+          "type": "boolean"
+        },
+        "teamName": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "mode",
+        "roundCount",
+        "placement",
+        "earnedScore",
+        "wonCrown",
+        "teamName",
+        "createdAt"
+      ]
+    },
+    "ClassroomRoom": {
+      "title": "ClassroomRoom",
+      "description": "Teacher-hosted classroom game room storing match settings, stage playlist, and live phase state.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "hostClientId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "playing", "round_result", "podium", "closed"]
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["solo_knockout", "team_cumulative"]
+        },
+        "roundCount": {
+          "type": "integer"
+        },
+        "teamCount": {
+          "type": "integer"
+        },
+        "teamElimination": {
+          "type": "boolean"
+        },
+        "stagePickMode": {
+          "type": "string",
+          "enum": ["random", "manual"]
+        },
+        "selectedStages": {
+          "type": "array"
+        },
+        "playlist": {
+          "type": "array"
+        },
+        "teacherMode": {
+          "type": "string",
+          "enum": ["spectator", "player"]
+        },
+        "fillWithBots": {
+          "type": "boolean"
+        },
+        "currentRoundIdx": {
+          "type": "integer"
+        },
+        "matchSeed": {
+          "type": "integer"
+        },
+        "roundSeq": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "roomCode",
+        "hostClientId",
+        "status",
+        "mode",
+        "roundCount",
+        "teamCount",
+        "teamElimination",
+        "stagePickMode",
+        "selectedStages",
+        "playlist",
+        "teacherMode",
+        "fillWithBots",
+        "currentRoundIdx",
+        "matchSeed",
+        "roundSeq",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ClassroomMember": {
+      "title": "ClassroomMember",
+      "description": "Participant joined in a classroom room with nickname, avatar appearance, and live match state.",
+      "type": "object",
+      "properties": {
+        "clientId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "nickname": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "role": {
+          "type": "string",
+          "enum": ["teacher", "student"]
+        },
+        "bodyColor": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "pattern": {
+          "type": "string",
+          "enum": ["solid", "twotone", "stripe", "star"]
+        },
+        "patternColor": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "visorStyle": {
+          "type": "string",
+          "enum": ["classic", "happy", "cool", "wink"]
+        },
+        "hatType": {
+          "type": "string",
+          "enum": ["none", "crown", "cap", "antenna", "halo", "horns"]
+        },
+        "teamId": {
+          "type": "integer"
+        },
+        "kicked": {
+          "type": "boolean"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "z": {
+          "type": "number"
+        },
+        "yaw": {
+          "type": "number"
+        },
+        "vx": {
+          "type": "number"
+        },
+        "vz": {
+          "type": "number"
+        },
+        "grounded": {
+          "type": "boolean"
+        },
+        "diving": {
+          "type": "boolean"
+        },
+        "tumbling": {
+          "type": "boolean"
+        },
+        "finished": {
+          "type": "boolean"
+        },
+        "eliminated": {
+          "type": "boolean"
+        },
+        "roundScore": {
+          "type": "integer"
+        },
+        "cumulativeScore": {
+          "type": "integer"
+        },
+        "finishTimeMs": {
+          "type": "integer"
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "clientId",
+        "roomCode",
+        "nickname",
+        "role",
+        "bodyColor",
+        "pattern",
+        "patternColor",
+        "visorStyle",
+        "hatType",
+        "teamId",
+        "kicked",
+        "x",
+        "y",
+        "z",
+        "yaw",
+        "vx",
+        "vz",
+        "grounded",
+        "diving",
+        "tumbling",
+        "finished",
+        "eliminated",
+        "roundScore",
+        "cumulativeScore",
+        "finishTimeMs",
+        "joinedAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private player profile with customization and career stats."
+    },
+    "/users/{userId}/matches/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchRecord" },
+      "description": "Private match history subcollection owned by the user."
+    },
+    "/leaderboard/{userId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Public leaderboard entries without PII."
+    },
+    "/rooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/ClassroomRoom" },
+      "description": "Teacher-created classroom game room keyed by random 6-character code."
+    },
+    "/rooms/{roomCode}/members/{clientId}": {
+      "schema": { "$ref": "#/entities/ClassroomMember" },
+      "description": "Participants joined inside a classroom game room."
+    }
+  }
+}
