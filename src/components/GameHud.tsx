@@ -1,10 +1,14 @@
 import React, { useRef } from 'react';
-import { Eye, LogOut, Music, Video, Volume2, VolumeX } from 'lucide-react';
+import { Eye, LogOut, Music, UserMinus, Video, Volume2, VolumeX, WifiOff } from 'lucide-react';
+import { RoomMember } from '../game/roomTypes';
 import { HudSnapshot, STAGE_MAP, TEAMS } from '../game/types';
 
 interface GameHudProps {
   hud: HudSnapshot;
   roomCode?: string | null;
+  isRoomHost?: boolean;
+  disconnectedMembers?: RoomMember[];
+  onKickMember?: (clientId: string) => void;
   bgmEnabled?: boolean;
   muted?: boolean;
   onToggleBgm?: () => void;
@@ -19,6 +23,9 @@ interface GameHudProps {
 export const GameHud: React.FC<GameHudProps> = ({
   hud,
   roomCode,
+  isRoomHost = false,
+  disconnectedMembers = [],
+  onKickMember,
   bgmEnabled = true,
   muted = false,
   onToggleBgm,
@@ -97,8 +104,11 @@ export const GameHud: React.FC<GameHudProps> = ({
               </>
             )}
           </div>
-          <div className="mt-0.5 font-display text-base font-extrabold text-white">
-            {stageMeta.name}
+          <div className="mt-0.5 flex items-baseline gap-2">
+            <span className="font-display text-base font-extrabold text-white">
+              {stageMeta.name}
+            </span>
+            <span className="text-[10px] font-bold text-amber-300/80">by 의리T</span>
           </div>
         </div>
 
@@ -119,7 +129,7 @@ export const GameHud: React.FC<GameHudProps> = ({
         <div className="flex items-start gap-2">
           <div className="hud-panel rounded-xl px-4 py-2.5 text-right">
             {isTeamMode ? (
-              <div className="flex items-center gap-3">
+              <div className="flex max-w-[300px] flex-wrap items-center justify-end gap-x-3 gap-y-1">
                 {hud.teamStandings.map((t) => (
                   <div
                     key={t.teamId}
@@ -214,6 +224,52 @@ export const GameHud: React.FC<GameHudProps> = ({
         {hud.phase === 'playing' && hud.statusBanner && (
           <div className="hud-panel-strong rounded-xl px-5 py-2 font-display text-base font-extrabold text-amber-300 shadow-lg">
             {hud.statusBanner}
+          </div>
+        )}
+        {hud.phase === 'playing' && !hud.isSpectator && hud.activeBuff && (
+          <div className="hud-panel-strong mt-2 flex items-center gap-3 rounded-xl border border-white/15 px-4 py-2 shadow-lg">
+            <span
+              className="h-2.5 w-2.5 shrink-0 rounded-full"
+              style={{ backgroundColor: hud.activeBuff.colorHex }}
+            />
+            <span className="text-xs font-extrabold text-white whitespace-nowrap">
+              {hud.activeBuff.label}
+            </span>
+            <div className="h-1.5 w-24 overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full transition-all duration-100"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round((hud.activeBuff.remainingSec / hud.activeBuff.durationSec) * 100)
+                  )}%`,
+                  backgroundColor: hud.activeBuff.colorHex,
+                }}
+              />
+            </div>
+            <span className="font-mono-num w-9 text-right text-xs font-bold text-slate-200">
+              {hud.activeBuff.remainingSec.toFixed(1)}s
+            </span>
+          </div>
+        )}
+        {isRoomHost && disconnectedMembers.length > 0 && onKickMember && (
+          <div className="hud-panel-strong pointer-events-auto mt-2 flex flex-wrap items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/75 px-3.5 py-2 text-xs">
+            <span className="flex items-center gap-1 font-bold text-rose-200">
+              <WifiOff className="h-3.5 w-3.5 text-rose-400" />
+              연결 끊긴 학생:
+            </span>
+            {disconnectedMembers.map((m) => (
+              <button
+                key={m.clientId}
+                type="button"
+                onClick={() => onKickMember(m.clientId)}
+                className="flex items-center gap-1 rounded-lg bg-rose-500 px-2.5 py-1 text-[11px] font-extrabold text-white transition-colors hover:bg-rose-400"
+              >
+                <span>{m.nickname}</span>
+                <UserMinus className="h-3 w-3" />
+                <span>내보내기</span>
+              </button>
+            ))}
           </div>
         )}
       </div>

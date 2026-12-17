@@ -1,4 +1,4 @@
-import type { CharacterAppearance, MatchConfig, StageId } from './types';
+import type { CharacterAppearance, GameMode, MatchConfig, StageId } from './types';
 
 export type ClassroomRole = 'solo' | 'teacher' | 'student';
 export type TeacherPlayMode = 'spectator' | 'player';
@@ -11,6 +11,7 @@ export interface RoomMember {
   appearance: CharacterAppearance;
   teamId: number | null;
   connected: boolean;
+  lastSeenMs?: number;
   eliminated: boolean;
   cumulativeScore: number;
   roundScore: number;
@@ -52,7 +53,7 @@ export interface AuthoritativeRoundResult {
   roundIndex: number;
   totalRounds: number;
   stageId: StageId;
-  mode: 'solo_knockout' | 'team_cumulative';
+  mode: GameMode;
   isFinalRound: boolean;
   winnerName: string;
   winnerTeamId: number | null;

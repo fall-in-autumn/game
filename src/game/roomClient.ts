@@ -28,6 +28,9 @@ import {
   buildPlaylist,
   CharacterAppearance,
   DEFAULT_MATCH_CONFIG,
+  GameMode,
+  MAX_TEAMS,
+  MIN_TEAMS,
   RoundSummary,
   StageId,
   STAGES,
@@ -49,6 +52,24 @@ export interface RoomClientCallbacks {
 const VALID_STAGE_IDS: StageId[] = STAGES.map((s) => s.id);
 const MOTION_THROTTLE_PLAYING_MS = 650;
 const MOTION_THROTTLE_WAITING_MS = 900;
+const HEARTBEAT_INTERVAL_MS = 11_000;
+const PRESENCE_CHECK_INTERVAL_MS = 5_000;
+const DISCONNECT_TIMEOUT_MS = 28_000;
+
+function shuffleArray<T>(items: T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function parseGameMode(raw: unknown): GameMode {
+  if (raw === 'team_cumulative') return 'team_cumulative';
+  if (raw === 'solo_cumulative') return 'solo_cumulative';
+  return 'solo_knockout';
+}
 
 function randomRoomCode(): string {
   const codeNum = 100000 + Math.floor(Math.random() * 900000);
@@ -89,8 +110,9 @@ function sanitizeRoomSettings(settings: RoomMatchSettings): RoomMatchSettings {
   const roundCount = validRounds.includes(settings.roundCount)
     ? settings.roundCount
     : DEFAULT_MATCH_CONFIG.roundCount;
-  const mode = settings.mode === 'team_cumulative' ? 'team_cumulative' : 'solo_knockout';
-  const teamCount = settings.teamCount === 4 ? 4 : 2;
+  const mode = parseGameMode(settings.mode);
+  const rawTeamCount = Math.trunc(Number(settings.teamCount) || 2);
+  const teamCount = Math.max(MIN_TEAMS, Math.min(MAX_TEAMS, rawTeamCount));
   const stagePickMode = settings.stagePickMode === 'manual' ? 'manual' : 'random';
   const selectedStages: StageId[] = [];
   for (let i = 0; i < roundCount; i++) {
@@ -103,7 +125,10 @@ function sanitizeRoomSettings(settings: RoomMatchSettings): RoomMatchSettings {
     roundCount,
     mode,
     teamCount,
-    teamElimination: roundCount > 1 ? Boolean(settings.teamElimination) : false,
+    teamElimination:
+      mode === 'team_cumulative' && roundCount > 1 && teamCount >= 3
+        ? Boolean(settings.teamElimination)
+        : false,
     stagePickMode,
     selectedStages,
     teacherMode: settings.teacherMode === 'player' ? 'player' : 'spectator',
@@ -123,16 +148,26 @@ interface InternalRoomMeta {
   latestResultId: string;
 }
 
+type InternalMemberRecord = RoomMember & {
+  motion?: RemoteRunnerMotion;
+  kicked?: boolean;
+  serverUpdatedMs: number;
+  localSeenAtMs: number;
+};
+
 export class ClassroomRoomClient {
   private callbacks: RoomClientCallbacks;
   private clientId: string = randomClientId();
   private activeRoomCode: string | null = null;
   private isHost = false;
   private roomMeta: InternalRoomMeta | null = null;
-  private membersMap = new Map<string, RoomMember & { motion?: RemoteRunnerMotion; kicked?: boolean }>();
+  private membersMap = new Map<string, InternalMemberRecord>();
 
   private unsubRoom: Unsubscribe | null = null;
   private unsubMembers: Unsubscribe | null = null;
+  private heartbeatTimer: number | null = null;
+  private presenceCheckTimer: number | null = null;
+  private lastMemberWriteAtMs = 0;
 
   private lastStatus: RoomStatus | 'closed' | null = null;
   private lastRoundSeq = -1;
@@ -153,7 +188,59 @@ export class ClassroomRoomClient {
     this.callbacks.onConnectionChange(true);
   }
 
+  private startPresenceTimers(): void {
+    this.stopPresenceTimers();
+    this.lastMemberWriteAtMs = Date.now();
+
+    this.heartbeatTimer = window.setInterval(() => {
+      if (!this.activeRoomCode || this.motionWriteInFlight) return;
+      const now = Date.now();
+      if (now - this.lastMemberWriteAtMs < HEARTBEAT_INTERVAL_MS - 1500) return;
+      this.lastMemberWriteAtMs = now;
+      const code = this.activeRoomCode;
+      const cid = this.clientId;
+      void updateDoc(doc(db, 'rooms', code, 'members', cid), {
+        updatedAt: serverTimestamp(),
+      }).catch(() => {
+        // Ignore transient heartbeat errors on leave/close
+      });
+    }, HEARTBEAT_INTERVAL_MS);
+
+    this.presenceCheckTimer = window.setInterval(() => {
+      if (!this.activeRoomCode || !this.roomMeta) return;
+      const now = Date.now();
+      let changed = false;
+      for (const m of this.membersMap.values()) {
+        if (m.kicked) continue;
+        const nextConnected =
+          m.clientId === this.clientId || now - m.localSeenAtMs < DISCONNECT_TIMEOUT_MS;
+        if (m.connected !== nextConnected) {
+          m.connected = nextConnected;
+          changed = true;
+        }
+      }
+      if (changed) {
+        const snap = this.buildSnapshot();
+        if (snap) {
+          this.callbacks.onState(snap);
+        }
+      }
+    }, PRESENCE_CHECK_INTERVAL_MS);
+  }
+
+  private stopPresenceTimers(): void {
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.presenceCheckTimer !== null) {
+      window.clearInterval(this.presenceCheckTimer);
+      this.presenceCheckTimer = null;
+    }
+  }
+
   private clearSubscriptions(): void {
+    this.stopPresenceTimers();
     if (this.unsubRoom) {
       this.unsubRoom();
       this.unsubRoom = null;
@@ -176,16 +263,21 @@ export class ClassroomRoomClient {
 
   private buildSnapshot(): RoomSnapshot | null {
     if (!this.roomMeta || this.roomMeta.status === 'closed') return null;
+    const now = Date.now();
     const members: RoomMember[] = [];
     for (const m of this.membersMap.values()) {
       if (m.kicked) continue;
+      const isConnected =
+        m.clientId === this.clientId || now - m.localSeenAtMs < DISCONNECT_TIMEOUT_MS;
+      m.connected = isConnected;
       members.push({
         clientId: m.clientId,
         nickname: m.nickname,
         role: m.role,
         appearance: m.appearance,
         teamId: m.teamId,
-        connected: m.connected,
+        connected: isConnected,
+        lastSeenMs: m.localSeenAtMs,
         eliminated: m.eliminated,
         cumulativeScore: m.cumulativeScore,
         roundScore: m.roundScore,
@@ -256,7 +348,7 @@ export class ClassroomRoomClient {
           stageId: VALID_STAGE_IDS.includes(d.stageId as StageId)
             ? (d.stageId as StageId)
             : 'obstacle_sprint',
-          mode: d.mode === 'team_cumulative' ? 'team_cumulative' : 'solo_knockout',
+          mode: parseGameMode(d.mode),
           isFinalRound: Boolean(d.isFinalRound),
           winnerName: String(d.winnerName || '우승자'),
           winnerTeamId: Number.isInteger(rawWinnerTeam) && rawWinnerTeam >= 0 ? rawWinnerTeam : null,
@@ -299,9 +391,9 @@ export class ClassroomRoomClient {
         }
 
         const settings = sanitizeRoomSettings({
-          mode: d.mode,
+          mode: parseGameMode(d.mode),
           roundCount: Number(d.roundCount) as 1 | 3 | 5 | 7,
-          teamCount: Number(d.teamCount) as 2 | 4,
+          teamCount: Number(d.teamCount) || 2,
           teamElimination: Boolean(d.teamElimination),
           stagePickMode: d.stagePickMode,
           selectedStages: Array.isArray(d.selectedStages) ? d.selectedStages : [],
@@ -381,8 +473,20 @@ export class ClassroomRoomClient {
     this.unsubMembers = onSnapshot(
       membersQuery,
       (snap) => {
-        const nextMap = new Map<string, RoomMember & { motion?: RemoteRunnerMotion; kicked?: boolean }>();
+        const now = Date.now();
+        const nextMap = new Map<string, InternalMemberRecord>();
         const remoteMotions: RemoteRunnerMotion[] = [];
+
+        // Find our own server timestamp (if committed) to anchor clock-skew-free staleness checks
+        let selfServerMs = 0;
+        for (const docSnap of snap.docs) {
+          const d = docSnap.data();
+          if (String(d.clientId || docSnap.id) === this.clientId) {
+            selfServerMs =
+              d.updatedAt?.toMillis?.() ?? d.joinedAt?.toMillis?.() ?? 0;
+            break;
+          }
+        }
 
         for (const docSnap of snap.docs) {
           const d = docSnap.data();
@@ -403,20 +507,43 @@ export class ClassroomRoomClient {
             hatType: d.hatType,
           });
           const rawFinish = Number(d.finishTimeMs) || 0;
+          const serverUpdatedMs =
+            d.updatedAt?.toMillis?.() ?? d.joinedAt?.toMillis?.() ?? 0;
+          const prevMember = this.membersMap.get(cid);
 
-          const member: RoomMember & { motion?: RemoteRunnerMotion; kicked?: boolean } = {
+          let localSeenAtMs = now;
+          if (cid === this.clientId) {
+            localSeenAtMs = now;
+          } else if (prevMember) {
+            if (serverUpdatedMs > 0 && serverUpdatedMs !== prevMember.serverUpdatedMs) {
+              localSeenAtMs = now;
+            } else {
+              localSeenAtMs = prevMember.localSeenAtMs;
+            }
+          } else if (selfServerMs > 0 && serverUpdatedMs > 0) {
+            const ageMs = Math.max(0, selfServerMs - serverUpdatedMs);
+            localSeenAtMs = now - ageMs;
+          }
+
+          const isConnected =
+            !kicked && (cid === this.clientId || now - localSeenAtMs < DISCONNECT_TIMEOUT_MS);
+
+          const member: InternalMemberRecord = {
             clientId: cid,
             nickname: sanitizeDisplayName(String(d.nickname || '러너')).slice(0, 24),
             role: d.role === 'teacher' ? 'teacher' : 'student',
             appearance,
             teamId,
-            connected: !kicked,
+            connected: isConnected,
+            lastSeenMs: localSeenAtMs,
             eliminated: Boolean(d.eliminated),
             cumulativeScore: Number(d.cumulativeScore) || 0,
             roundScore: Number(d.roundScore) || 0,
             finished: Boolean(d.finished),
             finishTimeMs: rawFinish > 0 ? rawFinish : null,
             kicked,
+            serverUpdatedMs,
+            localSeenAtMs,
           };
           nextMap.set(cid, member);
 
@@ -514,6 +641,8 @@ export class ClassroomRoomClient {
         updatedAt: serverTimestamp(),
       });
 
+      const hostInitTeamId =
+        settings.mode === 'team_cumulative' && settings.teacherMode === 'player' ? 0 : -1;
       batch.set(memberRef, {
         clientId: this.clientId,
         roomCode,
@@ -524,7 +653,7 @@ export class ClassroomRoomClient {
         patternColor: cleanApp.patternColor,
         visorStyle: cleanApp.visorStyle,
         hatType: cleanApp.hatType,
-        teamId: -1,
+        teamId: hostInitTeamId,
         kicked: false,
         x: 0,
         y: 0,
@@ -562,19 +691,23 @@ export class ClassroomRoomClient {
       this.lastStatus = 'waiting';
       this.lastRoundSeq = 0;
       this.lastAppliedResultId = '';
+      const nowMs = Date.now();
       this.membersMap.set(this.clientId, {
         clientId: this.clientId,
         nickname: cleanName,
         role: 'teacher',
         appearance: cleanApp,
-        teamId: null,
+        teamId: hostInitTeamId >= 0 ? hostInitTeamId : null,
         connected: true,
+        lastSeenMs: nowMs,
         eliminated: false,
         cumulativeScore: 0,
         roundScore: 0,
         finished: false,
         finishTimeMs: null,
         kicked: false,
+        serverUpdatedMs: 0,
+        localSeenAtMs: nowMs,
       });
 
       const initialSnap = this.buildSnapshot();
@@ -582,6 +715,7 @@ export class ClassroomRoomClient {
         this.callbacks.onJoined(this.clientId, initialSnap);
       }
       this.attachRoomListeners(roomCode);
+      this.startPresenceTimers();
     } catch (err) {
       logRoomFirestoreError(err, OperationType.CREATE, 'rooms');
       this.callbacks.onError('방 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.');
@@ -597,7 +731,10 @@ export class ClassroomRoomClient {
     nickname: string,
     appearance: CharacterAppearance
   ): Promise<void> {
-    const code = rawCode.trim().replace(/[^0-9]/g, '');
+    const normalizedDigits = rawCode.replace(/[０-９]/g, (ch) =>
+      String.fromCharCode(ch.charCodeAt(0) - 0xfee0)
+    );
+    const code = normalizedDigits.trim().replace(/[^0-9]/g, '');
     if (code.length !== 6) {
       this.callbacks.onError('6자리 숫자 입장 코드를 정확히 입력해 주세요.');
       return;
@@ -621,6 +758,21 @@ export class ClassroomRoomClient {
       const cleanApp = sanitizeAppearance(appearance);
       const cleanName = sanitizeDisplayName(nickname || '학생').slice(0, 24);
 
+      const settings = sanitizeRoomSettings({
+        mode: parseGameMode(d.mode),
+        roundCount: Number(d.roundCount) as 1 | 3 | 5 | 7,
+        teamCount: Number(d.teamCount) || 2,
+        teamElimination: Boolean(d.teamElimination),
+        stagePickMode: d.stagePickMode,
+        selectedStages: Array.isArray(d.selectedStages) ? d.selectedStages : [],
+        teacherMode: d.teacherMode,
+        fillWithBots: Boolean(d.fillWithBots),
+      });
+      const initialTeamId =
+        settings.mode === 'team_cumulative'
+          ? Math.floor(Math.random() * settings.teamCount)
+          : -1;
+
       const memberRef = doc(db, 'rooms', code, 'members', this.clientId);
       await setDoc(memberRef, {
         clientId: this.clientId,
@@ -632,7 +784,7 @@ export class ClassroomRoomClient {
         patternColor: cleanApp.patternColor,
         visorStyle: cleanApp.visorStyle,
         hatType: cleanApp.hatType,
-        teamId: -1,
+        teamId: initialTeamId,
         kicked: false,
         x: 0,
         y: 0,
@@ -652,16 +804,6 @@ export class ClassroomRoomClient {
         updatedAt: serverTimestamp(),
       });
 
-      const settings = sanitizeRoomSettings({
-        mode: d.mode,
-        roundCount: Number(d.roundCount) as 1 | 3 | 5 | 7,
-        teamCount: Number(d.teamCount) as 2 | 4,
-        teamElimination: Boolean(d.teamElimination),
-        stagePickMode: d.stagePickMode,
-        selectedStages: Array.isArray(d.selectedStages) ? d.selectedStages : [],
-        teacherMode: d.teacherMode,
-        fillWithBots: Boolean(d.fillWithBots),
-      });
       const playlist = Array.isArray(d.playlist)
         ? (d.playlist.filter((id: unknown) => VALID_STAGE_IDS.includes(id as StageId)) as StageId[])
         : buildPlaylist(settings);
@@ -682,19 +824,23 @@ export class ClassroomRoomClient {
       this.lastStatus = 'waiting';
       this.lastRoundSeq = this.roomMeta.roundSeq;
       this.lastAppliedResultId = this.roomMeta.latestResultId;
+      const nowMs = Date.now();
       this.membersMap.set(this.clientId, {
         clientId: this.clientId,
         nickname: cleanName,
         role: 'student',
         appearance: cleanApp,
-        teamId: null,
+        teamId: initialTeamId >= 0 ? initialTeamId : null,
         connected: true,
+        lastSeenMs: nowMs,
         eliminated: false,
         cumulativeScore: 0,
         roundScore: 0,
         finished: false,
         finishTimeMs: null,
         kicked: false,
+        serverUpdatedMs: 0,
+        localSeenAtMs: nowMs,
       });
 
       const initialSnap = this.buildSnapshot();
@@ -702,9 +848,17 @@ export class ClassroomRoomClient {
         this.callbacks.onJoined(this.clientId, initialSnap);
       }
       this.attachRoomListeners(code);
+      this.startPresenceTimers();
     } catch (err) {
-      console.error('Join room failed:', err);
-      this.callbacks.onError('방 입장에 실패했습니다. 방 코드를 다시 확인해 주세요.');
+      logRoomFirestoreError(err, OperationType.CREATE, `rooms/${code}/members/${this.clientId}`);
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      if (errMsg.includes('permission-denied') || errMsg.includes('Missing or insufficient permissions')) {
+        this.callbacks.onError('방 입장 권한이 거부되었습니다. 방이 이미 시작되었거나 닫혔는지 확인해 주세요.');
+      } else if (errMsg.includes('offline') || errMsg.includes('unavailable')) {
+        this.callbacks.onError('네트워크 연결이 원활하지 않습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.');
+      } else {
+        this.callbacks.onError('방 입장에 실패했습니다. 방 코드를 다시 확인해 주세요.');
+      }
     }
   }
 
@@ -729,6 +883,7 @@ export class ClassroomRoomClient {
     if (!this.activeRoomCode) return;
     const cleanName = sanitizeDisplayName(nickname).slice(0, 24);
     const cleanApp = sanitizeAppearance(appearance);
+    this.lastMemberWriteAtMs = Date.now();
     void updateDoc(doc(db, 'rooms', this.activeRoomCode, 'members', this.clientId), {
       nickname: cleanName,
       bodyColor: cleanApp.bodyColor,
@@ -744,9 +899,11 @@ export class ClassroomRoomClient {
 
   public updateSettings(rawSettings: RoomMatchSettings): void {
     if (!this.activeRoomCode || !this.isHost) return;
+    const prevSettings = this.roomMeta?.settings;
     const settings = sanitizeRoomSettings(rawSettings);
     const playlist = buildPlaylist(settings);
-    void updateDoc(doc(db, 'rooms', this.activeRoomCode), {
+    const code = this.activeRoomCode;
+    void updateDoc(doc(db, 'rooms', code), {
       mode: settings.mode,
       roundCount: settings.roundCount,
       teamCount: settings.teamCount,
@@ -757,9 +914,102 @@ export class ClassroomRoomClient {
       teacherMode: settings.teacherMode,
       fillWithBots: settings.fillWithBots,
       updatedAt: serverTimestamp(),
-    }).catch((err) => {
-      console.error('Update settings failed:', err);
+    })
+      .then(() => {
+        if (!prevSettings) return;
+        const teamConfigChanged =
+          prevSettings.mode !== settings.mode ||
+          prevSettings.teamCount !== settings.teamCount ||
+          prevSettings.teacherMode !== settings.teacherMode;
+        if (teamConfigChanged) {
+          if (settings.mode === 'team_cumulative') {
+            void this.assignRandomTeamsAsync(settings.teamCount, settings.teacherMode);
+          } else {
+            void this.clearMemberTeamsAsync();
+          }
+        }
+      })
+      .catch((err) => {
+        console.error('Update settings failed:', err);
+      });
+  }
+
+  public shuffleTeams(): void {
+    if (!this.activeRoomCode || !this.isHost || !this.roomMeta) return;
+    if (this.roomMeta.settings.mode !== 'team_cumulative') return;
+    void this.assignRandomTeamsAsync(
+      this.roomMeta.settings.teamCount,
+      this.roomMeta.settings.teacherMode
+    );
+  }
+
+  private async clearMemberTeamsAsync(): Promise<void> {
+    if (!this.activeRoomCode || !this.isHost) return;
+    const code = this.activeRoomCode;
+    const toClear = Array.from(this.membersMap.values()).filter(
+      (m) => !m.kicked && m.teamId !== null
+    );
+    if (toClear.length === 0) return;
+    try {
+      for (let i = 0; i < toClear.length; i += 15) {
+        const chunk = toClear.slice(i, i + 15);
+        const batch = writeBatch(db);
+        for (const m of chunk) {
+          batch.update(doc(db, 'rooms', code, 'members', m.clientId), {
+            teamId: -1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      }
+    } catch (err) {
+      logRoomFirestoreError(err, OperationType.UPDATE, `rooms/${code}/members`);
+    }
+  }
+
+  private async assignRandomTeamsAsync(
+    teamCount: number,
+    teacherMode: RoomMatchSettings['teacherMode']
+  ): Promise<void> {
+    if (!this.activeRoomCode || !this.isHost) return;
+    const code = this.activeRoomCode;
+    const safeCount = Math.max(MIN_TEAMS, Math.min(MAX_TEAMS, Math.trunc(teamCount)));
+    const allMembers = Array.from(this.membersMap.values()).filter((m) => !m.kicked);
+    const activeMembers = shuffleArray(
+      allMembers.filter((m) => m.role === 'student' || teacherMode === 'player')
+    );
+    const spectators = allMembers.filter(
+      (m) => m.role === 'teacher' && teacherMode === 'spectator'
+    );
+
+    const assignments: { clientId: string; teamId: number }[] = [];
+    // Randomize starting team offset so small groups don't always cluster on team 0
+    const startOffset = Math.floor(Math.random() * safeCount);
+    activeMembers.forEach((m, idx) => {
+      assignments.push({
+        clientId: m.clientId,
+        teamId: (startOffset + idx) % safeCount,
+      });
     });
+    spectators.forEach((m) => {
+      assignments.push({ clientId: m.clientId, teamId: -1 });
+    });
+
+    try {
+      for (let i = 0; i < assignments.length; i += 15) {
+        const chunk = assignments.slice(i, i + 15);
+        const batch = writeBatch(db);
+        for (const item of chunk) {
+          batch.update(doc(db, 'rooms', code, 'members', item.clientId), {
+            teamId: item.teamId,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      }
+    } catch (err) {
+      logRoomFirestoreError(err, OperationType.UPDATE, `rooms/${code}/members`);
+    }
   }
 
   public kickMember(targetClientId: string): void {
@@ -770,6 +1020,34 @@ export class ClassroomRoomClient {
     }).catch((err) => {
       console.error('Kick member failed:', err);
     });
+  }
+
+  public kickDisconnectedMembers(): string[] {
+    if (!this.activeRoomCode || !this.isHost) return [];
+    const code = this.activeRoomCode;
+    const disconnected = Array.from(this.membersMap.values()).filter(
+      (m) => !m.kicked && m.clientId !== this.clientId && m.role === 'student' && !m.connected
+    );
+    if (disconnected.length === 0) return [];
+    const kickedIds = disconnected.map((m) => m.clientId);
+    void (async () => {
+      try {
+        for (let i = 0; i < disconnected.length; i += 15) {
+          const chunk = disconnected.slice(i, i + 15);
+          const batch = writeBatch(db);
+          for (const m of chunk) {
+            batch.update(doc(db, 'rooms', code, 'members', m.clientId), {
+              kicked: true,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
+        }
+      } catch (err) {
+        logRoomFirestoreError(err, OperationType.UPDATE, `rooms/${code}/members`);
+      }
+    })();
+    return kickedIds;
   }
 
   public startGame(): void {
@@ -797,14 +1075,46 @@ export class ClassroomRoomClient {
       const nextSeq = Math.min(9999, (this.roomMeta.roundSeq || 0) + 1);
 
       const allMembers = Array.from(this.membersMap.values()).filter((m) => !m.kicked);
-      let runnerIdx = 0;
+      // Preserve valid pre-shuffled teams in team_cumulative; assign balanced random teams only to unassigned runners
+      const teamCounts = new Array<number>(settings.teamCount).fill(0);
+      if (settings.mode === 'team_cumulative') {
+        for (const m of allMembers) {
+          const isActiveRunner = m.role === 'student' || settings.teacherMode === 'player';
+          if (
+            isActiveRunner &&
+            m.teamId !== null &&
+            m.teamId >= 0 &&
+            m.teamId < settings.teamCount
+          ) {
+            teamCounts[m.teamId] += 1;
+          }
+        }
+      }
+
+      const pickLeastPopulatedRandomTeam = (): number => {
+        let minVal = Infinity;
+        for (let t = 0; t < settings.teamCount; t++) {
+          if (teamCounts[t] < minVal) minVal = teamCounts[t];
+        }
+        const candidates: number[] = [];
+        for (let t = 0; t < settings.teamCount; t++) {
+          if (teamCounts[t] === minVal) candidates.push(t);
+        }
+        const chosen = candidates[Math.floor(Math.random() * candidates.length)] ?? 0;
+        teamCounts[chosen] += 1;
+        return chosen;
+      };
+
       const memberUpdates = allMembers.map((m) => {
         const isActiveRunner = m.role === 'student' || settings.teacherMode === 'player';
-        const teamId =
-          isActiveRunner && settings.mode === 'team_cumulative'
-            ? runnerIdx % settings.teamCount
-            : -1;
-        if (isActiveRunner) runnerIdx++;
+        let teamId = -1;
+        if (isActiveRunner && settings.mode === 'team_cumulative') {
+          if (m.teamId !== null && m.teamId >= 0 && m.teamId < settings.teamCount) {
+            teamId = m.teamId;
+          } else {
+            teamId = pickLeastPopulatedRandomTeam();
+          }
+        }
         return { clientId: m.clientId, teamId };
       });
 
@@ -943,6 +1253,7 @@ export class ClassroomRoomClient {
     }
 
     this.lastMotionSentAt = now;
+    this.lastMemberWriteAtMs = Date.now();
     this.lastSentMotion = { ...motion };
     this.motionWriteInFlight = true;
 
@@ -1002,7 +1313,7 @@ export class ClassroomRoomClient {
       grabbedCrown: Boolean(p.grabbedCrown),
     }));
 
-    const teamStandingsPayload = summary.teamStandings.slice(0, 4).map((t) => ({
+    const teamStandingsPayload = summary.teamStandings.slice(0, MAX_TEAMS).map((t) => ({
       teamId: Math.max(0, Math.trunc(t.teamId)),
       name: sanitizeDisplayName(t.name).slice(0, 32),
       hex: t.hex,

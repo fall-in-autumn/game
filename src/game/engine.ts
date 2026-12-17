@@ -21,6 +21,7 @@ import {
   StageBuildResult,
 } from './stages';
 import {
+  ActiveBuffHud,
   BOT_NAMES,
   buildPlaylist,
   CharacterAppearance,
@@ -52,6 +53,13 @@ interface RunnerEntity {
   diveCooldown: number;
   tumbleTimer: number;
   checkpointIdx: number;
+  // Power-up buff timers & bonus score
+  speedTimer: number;
+  jumpTimer: number;
+  shieldTimer: number;
+  itemBonusScore: number;
+  shieldMesh?: THREE.Mesh;
+  buffRingMesh?: THREE.Mesh;
   // Remote multiplayer interpolation target
   remoteTargetPos?: THREE.Vector3;
   remoteTargetYaw?: number;
@@ -68,6 +76,12 @@ interface ConfettiPiece {
   mesh: THREE.Mesh;
   vel: THREE.Vector3;
   rotSpeed: THREE.Vector3;
+}
+
+interface ShockwaveFx {
+  mesh: THREE.Mesh;
+  age: number;
+  maxAge: number;
 }
 
 export interface EngineCallbacks {
@@ -148,6 +162,7 @@ export class TumbleGameEngine {
   private runnersGroup = new THREE.Group();
   private fxGroup = new THREE.Group();
   private confetti: ConfettiPiece[] = [];
+  private shockwaves: ShockwaveFx[] = [];
   private wardrobePreviewActive = false;
 
   // Podium showcase rigs
@@ -442,9 +457,16 @@ export class TumbleGameEngine {
       this.runnersGroup.remove(this.runnersGroup.children[0]);
     }
     while (this.fxGroup.children.length > 0) {
-      this.fxGroup.remove(this.fxGroup.children[0]);
+      const child = this.fxGroup.children[0];
+      this.fxGroup.remove(child);
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+        if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
+        else child.material.dispose();
+      }
     }
     this.confetti = [];
+    this.shockwaves = [];
     this.runners = [];
   }
 
@@ -629,6 +651,10 @@ export class TumbleGameEngine {
           diveCooldown: 0,
           tumbleTimer: 0,
           checkpointIdx: 0,
+          speedTimer: 0,
+          jumpTimer: 0,
+          shieldTimer: 0,
+          itemBonusScore: 0,
           aiSkill: 0.8,
           aiLaneOffset: 0,
           aiDecisionTimer: 0.6 + idx * 0.35,
@@ -645,9 +671,15 @@ export class TumbleGameEngine {
   public startTournament(config: MatchConfig): void {
     soundEngine.unlock();
     this.isClassroomRoom = false;
+    this.isRoomHost = false;
     this.isSpectator = false;
     this.spectateTargetId = 'overview';
-    this.config = { ...config, selectedStages: [...config.selectedStages] };
+    const safeTeamCount = Math.max(2, Math.min(TEAMS.length, Math.trunc(config.teamCount || 2)));
+    this.config = {
+      ...config,
+      teamCount: safeTeamCount,
+      selectedStages: [...config.selectedStages],
+    };
     this.playlist = buildPlaylist(this.config);
     this.currentRoundIdx = 0;
     this.eliminatedTeams.clear();
@@ -655,12 +687,15 @@ export class TumbleGameEngine {
     // Create 16 participants (Player + 15 Bots)
     const totalCount = 16;
     const shuffledNames = [...BOT_NAMES].sort(() => Math.random() - 0.5);
+    const shuffledTeamSlots = Array.from({ length: totalCount }, (_, i) => i % safeTeamCount).sort(
+      () => Math.random() - 0.5
+    );
     this.participants = [];
 
     for (let i = 0; i < totalCount; i++) {
       const isPlayer = i === 0;
       const teamId =
-        this.config.mode === 'team_cumulative' ? i % this.config.teamCount : null;
+        this.config.mode === 'team_cumulative' ? shuffledTeamSlots[i] : null;
       this.participants.push({
         id: isPlayer ? 'player' : `bot_${i}`,
         name: isPlayer ? this.playerDisplayName : shuffledNames[i - 1] || `봇 ${i}`,
@@ -694,12 +729,16 @@ export class TumbleGameEngine {
       myMember && myMember.role === 'teacher' && room.settings.teacherMode === 'spectator'
     );
     this.spectateTargetId = 'overview';
+    const safeTeamCount = Math.max(
+      2,
+      Math.min(TEAMS.length, Math.trunc(room.settings.teamCount || 2))
+    );
     this.config = {
       mode: room.settings.mode,
       roundCount: room.settings.roundCount,
       stagePickMode: room.settings.stagePickMode,
       selectedStages: [...room.settings.selectedStages],
-      teamCount: room.settings.teamCount,
+      teamCount: safeTeamCount,
       teamElimination: room.settings.teamElimination,
     };
     this.playlist = room.playlist.length > 0 ? [...room.playlist] : buildPlaylist(this.config);
@@ -787,6 +826,19 @@ export class TumbleGameEngine {
     this.emitHud();
   }
 
+  public removeDisconnectedParticipant(clientId: string): void {
+    const runner = this.runners.find((r) => r.state.id === clientId && r.state.isRemote);
+    if (runner) {
+      runner.state.eliminated = true;
+      runner.rig.root.visible = false;
+    }
+    const part = this.participants.find((p) => p.id === clientId);
+    if (part) {
+      part.eliminated = true;
+    }
+    this.emitHud();
+  }
+
   public applyRemoteMotions(motions: RemoteRunnerMotion[]): void {
     if (this.phase !== 'playing' && this.phase !== 'countdown' && this.phase !== 'lobby') return;
     const isLobbyPhase = this.phase === 'lobby';
@@ -827,7 +879,7 @@ export class TumbleGameEngine {
         // If remote player grabbed the golden crown in Solo Final, host ends round immediately
         if (this.activeStage?.crownGoal && this.isRoomHost && this.phase === 'playing') {
           runner.state.grabbedCrown = true;
-          runner.state.roundScore = Math.max(runner.state.roundScore, m.roundScore, 150);
+          runner.state.roundScore = Math.max(runner.state.roundScore, m.roundScore);
           this.statusBanner = `${runner.state.name}님이 크라운을 차지했습니다!`;
           this.statusBannerTimer = 3.0;
           this.finishRound();
@@ -885,6 +937,9 @@ export class TumbleGameEngine {
       if (existing) {
         existing.name = authP.name;
         existing.teamId = authP.teamId;
+        if (authP.eliminated && !existing.eliminated && existing.eliminatedRound === undefined) {
+          existing.eliminatedRound = result.roundIndex + 1;
+        }
         existing.eliminated = authP.eliminated;
         existing.roundRank = authP.roundRank;
         existing.roundScore = authP.roundScore;
@@ -903,6 +958,7 @@ export class TumbleGameEngine {
           teamId: authP.teamId,
           appearance: randomBotAppearance(syncedParticipants.length + 1),
           eliminated: authP.eliminated,
+          eliminatedRound: authP.eliminated ? result.roundIndex + 1 : undefined,
           cumulativeScore: authP.cumulativeScore,
           roundScore: authP.roundScore,
           finished: authP.finished,
@@ -1014,15 +1070,17 @@ export class TumbleGameEngine {
     const activeCount = activeParticipants.length;
     const isFinalRound = roundIdx === this.playlist.length - 1;
 
-    // Reset per-round metrics
-    activeParticipants.forEach((p) => {
+    // Reset per-round metrics for ALL participants so previously eliminated players never leak stale round scores/ranks
+    this.participants.forEach((p) => {
       p.roundScore = 0;
       p.finished = false;
       p.finishTimeMs = null;
       p.survivedSec = 0;
       p.ringsCollected = 0;
       p.grabbedCrown = false;
-      p.roundRank = activeCount;
+      if (!p.eliminated) {
+        p.roundRank = activeCount;
+      }
     });
 
     // Determine qualification quota for Solo Knockout
@@ -1084,6 +1142,10 @@ export class TumbleGameEngine {
         diveCooldown: 0,
         tumbleTimer: 0,
         checkpointIdx: 0,
+        speedTimer: 0,
+        jumpTimer: 0,
+        shieldTimer: 0,
+        itemBonusScore: 0,
         aiSkill: 0.72 + this.rng() * 0.38,
         aiLaneOffset: (this.rng() - 0.5) * 11,
         aiDecisionTimer: this.rng() * 0.5,
@@ -1116,11 +1178,12 @@ export class TumbleGameEngine {
 
     // Top 3 participants sorted identically from authoritative final standings
     const sorted = [...this.participants].sort((a, b) => {
-      if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
       if (this.config?.mode === 'solo_knockout') {
         if (a.roundRank !== b.roundRank) return a.roundRank - b.roundRank;
+        if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
         return b.cumulativeScore - a.cumulativeScore;
       }
+      if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
       if (b.cumulativeScore !== a.cumulativeScore) return b.cumulativeScore - a.cumulativeScore;
       return a.roundRank - b.roundRank;
     });
@@ -1855,6 +1918,24 @@ export class TumbleGameEngine {
       stage.crownGoal.mesh.rotation.y = this.elapsed * 2.2;
       stage.crownGoal.mesh.position.y = stage.crownGoal.y + Math.sin(this.elapsed * 3.4) * 0.32;
     }
+
+    // Power-Up Items bobbing, rotation & respawning
+    for (const item of stage.powerUps) {
+      if (item.active) {
+        item.mesh.visible = true;
+        item.mesh.rotation.y = this.elapsed * 2.1 + item.id * 0.9;
+        item.mesh.position.y = item.y + Math.sin(this.elapsed * 3.1 + item.id) * 0.24;
+      } else {
+        item.mesh.visible = false;
+        if (activePlay) {
+          item.respawnTimer -= dt;
+          if (item.respawnTimer <= 0) {
+            item.active = true;
+            item.mesh.visible = true;
+          }
+        }
+      }
+    }
   }
 
   private updatePlaying(dt: number): void {
@@ -1871,6 +1952,23 @@ export class TumbleGameEngine {
 
     this.updateStageObstacles(dt, true);
 
+    // Animate expanding 3D shockwave rings
+    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+      const fx = this.shockwaves[i];
+      fx.age += dt;
+      const t = Math.min(1, fx.age / fx.maxAge);
+      const radiusScale = 1 + t * 9.5;
+      fx.mesh.scale.set(radiusScale, radiusScale, 1);
+      const mat = fx.mesh.material as THREE.MeshBasicMaterial;
+      mat.opacity = (1 - t) * 0.82;
+      if (fx.age >= fx.maxAge) {
+        this.fxGroup.remove(fx.mesh);
+        fx.mesh.geometry.dispose();
+        mat.dispose();
+        this.shockwaves.splice(i, 1);
+      }
+    }
+
     const stageMeta = STAGE_MAP[stage.stageId];
 
     // Step physics for each active runner
@@ -1882,10 +1980,6 @@ export class TumbleGameEngine {
         }
         if (stageMeta.category === 'survival') {
           runner.state.survivedSec += dt;
-          runner.state.roundScore = Math.max(
-            runner.state.roundScore,
-            Math.floor(runner.state.survivedSec * 3)
-          );
         }
         if (runner.remoteTargetPos) {
           runner.pos.x += runner.vel.x * dt * 0.38;
@@ -1917,24 +2011,29 @@ export class TumbleGameEngine {
       }
 
       if (runner.state.eliminated || runner.state.finished) {
+        if (runner.shieldMesh) runner.shieldMesh.visible = false;
+        if (runner.buffRingMesh) runner.buffRingMesh.visible = false;
         if (runner.state.finished) {
           animateCharacterRig(runner.rig, 0, true, 0, 0, true, this.elapsed, dt);
         }
         continue;
       }
 
-      // Survival time tracking & team survival points
+      // Survival time tracking (authoritative score computed cleanly at round finish)
       if (stageMeta.category === 'survival') {
         runner.state.survivedSec += dt;
-        runner.state.roundScore = Math.floor(runner.state.survivedSec * 3);
       }
 
-      // Update timers
+      // Update timers & power-up buffs
       if (runner.diveTimer > 0) runner.diveTimer = Math.max(0, runner.diveTimer - dt);
       if (runner.diveCooldown > 0) runner.diveCooldown = Math.max(0, runner.diveCooldown - dt);
       if (runner.tumbleTimer > 0) runner.tumbleTimer = Math.max(0, runner.tumbleTimer - dt);
       if (runner.jumpBufferTimer > 0) runner.jumpBufferTimer = Math.max(0, runner.jumpBufferTimer - dt);
       if (runner.aiJumpCooldown > 0) runner.aiJumpCooldown = Math.max(0, runner.aiJumpCooldown - dt);
+      if (runner.speedTimer > 0) runner.speedTimer = Math.max(0, runner.speedTimer - dt);
+      if (runner.jumpTimer > 0) runner.jumpTimer = Math.max(0, runner.jumpTimer - dt);
+      if (runner.shieldTimer > 0) runner.shieldTimer = Math.max(0, runner.shieldTimer - dt);
+      this.updateRunnerBuffVisuals(runner);
 
       // Desired movement input
       _moveDir.set(0, 0, 0);
@@ -1959,9 +2058,10 @@ export class TumbleGameEngine {
         this.computeBotSteering(runner, stage, stageMeta.category, dt, _moveDir);
       }
 
-      // Apply movement acceleration
-      const maxSpeed = runner.state.isPlayer ? 10.6 : 8.4 + runner.aiSkill * 2.5;
-      const accel = runner.grounded ? 42 : 17;
+      // Apply movement acceleration (Turbo Boost multiplies maxSpeed by 1.42x)
+      const baseMaxSpeed = runner.state.isPlayer ? 10.6 : 8.4 + runner.aiSkill * 2.5;
+      const maxSpeed = baseMaxSpeed * (runner.speedTimer > 0 ? 1.42 : 1.0);
+      const accel = runner.grounded ? (runner.speedTimer > 0 ? 52 : 42) : 18;
       if (runner.diveTimer <= 0 && runner.tumbleTimer <= 0) {
         if (_moveDir.lengthSq() > 0.001) {
           const targetVx = _moveDir.x * maxSpeed;
@@ -1983,7 +2083,7 @@ export class TumbleGameEngine {
         runner.vel.z *= 1 - 1.2 * dt;
       }
 
-      // Coyote time & buffered jump
+      // Coyote time & buffered jump (Super Jump boosts jump impulse from 11.4 to 15.4)
       if (runner.grounded) {
         runner.coyoteTimer = 0.12;
       } else {
@@ -1991,7 +2091,7 @@ export class TumbleGameEngine {
       }
 
       if (runner.jumpBufferTimer > 0 && runner.coyoteTimer > 0 && runner.tumbleTimer <= 0) {
-        runner.vel.y = 11.4;
+        runner.vel.y = runner.jumpTimer > 0 ? 15.4 : 11.4;
         runner.grounded = false;
         runner.coyoteTimer = 0;
         runner.jumpBufferTimer = 0;
@@ -2086,11 +2186,14 @@ export class TumbleGameEngine {
           a.pos.z -= nz * overlap;
           b.pos.x += nx * overlap;
           b.pos.z += nz * overlap;
-          const push = 2.4;
-          a.vel.x -= nx * push * dt * 10;
-          a.vel.z -= nz * push * dt * 10;
-          b.vel.x += nx * push * dt * 10;
-          b.vel.z += nz * push * dt * 10;
+          const aShield = a.shieldTimer > 0;
+          const bShield = b.shieldTimer > 0;
+          const pushA = bShield && !aShield ? 7.2 : aShield && !bShield ? 0.6 : 2.4;
+          const pushB = aShield && !bShield ? 7.2 : bShield && !aShield ? 0.6 : 2.4;
+          a.vel.x -= nx * pushA * dt * 10;
+          a.vel.z -= nz * pushA * dt * 10;
+          b.vel.x += nx * pushB * dt * 10;
+          b.vel.z += nz * pushB * dt * 10;
         }
       }
     }
@@ -2245,7 +2348,120 @@ export class TumbleGameEngine {
     }
   }
 
+  private updateRunnerBuffVisuals(runner: RunnerEntity): void {
+    const hasShield = runner.shieldTimer > 0;
+    const hasSpeed = runner.speedTimer > 0;
+    const hasJump = runner.jumpTimer > 0;
+
+    if (hasShield) {
+      if (!runner.shieldMesh) {
+        const mat = new THREE.MeshStandardMaterial({
+          color: 0x38bdf8,
+          emissive: 0x0284c7,
+          emissiveIntensity: 0.45,
+          transparent: true,
+          opacity: 0.32,
+          roughness: 0.1,
+          metalness: 0.15,
+        });
+        const sphere = new THREE.Mesh(new THREE.SphereGeometry(1.08, 16, 12), mat);
+        sphere.position.y = 0.92;
+        runner.rig.root.add(sphere);
+        runner.shieldMesh = sphere;
+      }
+      runner.shieldMesh.visible = true;
+      const pulse = 1 + Math.sin(this.elapsed * 8) * 0.04;
+      runner.shieldMesh.scale.setScalar(pulse);
+    } else if (runner.shieldMesh) {
+      runner.shieldMesh.visible = false;
+    }
+
+    if (hasSpeed || hasJump) {
+      if (!runner.buffRingMesh) {
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: 0x22d3ee,
+          transparent: true,
+          opacity: 0.78,
+          side: THREE.DoubleSide,
+        });
+        const ring = new THREE.Mesh(new THREE.RingGeometry(0.62, 0.95, 22), ringMat);
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.y = 0.14;
+        runner.rig.root.add(ring);
+        runner.buffRingMesh = ring;
+      }
+      runner.buffRingMesh.visible = true;
+      const ringMat = runner.buffRingMesh.material as THREE.MeshBasicMaterial;
+      ringMat.color.setHex(hasSpeed ? 0x22d3ee : 0x34d399);
+      const pulse = 1 + Math.sin(this.elapsed * 10) * 0.12;
+      runner.buffRingMesh.scale.set(pulse, pulse, 1);
+    } else if (runner.buffRingMesh) {
+      runner.buffRingMesh.visible = false;
+    }
+  }
+
+  private triggerShockwave(caster: RunnerEntity): void {
+    // Visual expanding 3D orange-gold shockwave ring
+    const ringGeo = new THREE.RingGeometry(0.55, 0.92, 32);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xf97316,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+    });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(caster.pos.x, caster.pos.y + 0.35, caster.pos.z);
+    this.fxGroup.add(ring);
+    this.shockwaves.push({ mesh: ring, age: 0, maxAge: 0.52 });
+
+    const blastRadius = 8.2;
+    let hitCount = 0;
+    let nearPlayer = caster.state.isPlayer;
+
+    for (const target of this.runners) {
+      if (target === caster || target.state.eliminated || target.state.finished) continue;
+      const dx = target.pos.x - caster.pos.x;
+      const dy = target.pos.y - caster.pos.y;
+      const dz = target.pos.z - caster.pos.z;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist <= blastRadius && dist > 0.01) {
+        if (target.state.isPlayer) nearPlayer = true;
+        if (target.shieldTimer > 0) {
+          if (target.state.isPlayer) {
+            this.statusBanner = '🛡️ 무적 방패로 충격파를 막아냈습니다!';
+            this.statusBannerTimer = 1.6;
+          }
+          continue;
+        }
+        const horiz = Math.hypot(dx, dz) || 1;
+        const nx = dx / horiz;
+        const nz = dz / horiz;
+        const falloff = 1 - (dist / blastRadius) * 0.35;
+        target.vel.x = nx * 16.2 * falloff;
+        target.vel.z = nz * 16.2 * falloff;
+        target.vel.y = Math.max(target.vel.y, 7.6 * falloff);
+        target.grounded = false;
+        target.tumbleTimer = 0.45;
+        hitCount += 1;
+      }
+    }
+
+    if (nearPlayer) {
+      soundEngine.playShockwave();
+    }
+    if (caster.state.isPlayer) {
+      this.statusBanner =
+        hitCount > 0
+          ? `💣 충격파 폭발! 라이벌 ${hitCount}명을 날려버렸습니다!`
+          : '💣 충격파 폭발! 주변에 강력한 파동을 방출했습니다!';
+      this.statusBannerTimer = 2.0;
+    }
+  }
+
   private resolveObstacleCollisions(runner: RunnerEntity, stage: StageBuildResult): void {
+    const shielded = runner.shieldTimer > 0;
+
     // 1. Bumpers
     for (const b of stage.bumpers) {
       if (runner.pos.y > b.y + b.height + 0.3 || runner.pos.y + 1.5 < b.y) continue;
@@ -2259,10 +2475,13 @@ export class TumbleGameEngine {
         const nz = dz / d;
         runner.pos.x = b.x + nx * (minD + 0.05);
         runner.pos.z = b.z + nz * (minD + 0.05);
-        runner.vel.x = nx * b.impulse;
-        runner.vel.z = nz * b.impulse;
-        runner.vel.y = Math.max(runner.vel.y, 4.5);
-        runner.tumbleTimer = 0.25;
+        const imp = shielded ? b.impulse * 0.32 : b.impulse;
+        runner.vel.x = nx * imp;
+        runner.vel.z = nz * imp;
+        if (!shielded) {
+          runner.vel.y = Math.max(runner.vel.y, 4.5);
+          runner.tumbleTimer = 0.25;
+        }
         b.pulseTimer = 0.22;
         if (runner.state.isPlayer) soundEngine.playBounce();
       }
@@ -2294,11 +2513,16 @@ export class TumbleGameEngine {
         const worldPushX = -sin * localPushZ;
         const worldPushZ = cos * localPushZ;
 
-        runner.vel.x = worldPushX * sw.knockback + (rx / (Math.hypot(rx, rz) + 0.1)) * 4;
-        runner.vel.z = worldPushZ * sw.knockback + (rz / (Math.hypot(rx, rz) + 0.1)) * 4;
-        runner.vel.y = 5.8;
-        runner.grounded = false;
-        runner.tumbleTimer = 0.36;
+        if (shielded) {
+          runner.vel.x = worldPushX * 3.5;
+          runner.vel.z = worldPushZ * 3.5;
+        } else {
+          runner.vel.x = worldPushX * sw.knockback + (rx / (Math.hypot(rx, rz) + 0.1)) * 4;
+          runner.vel.z = worldPushZ * sw.knockback + (rz / (Math.hypot(rx, rz) + 0.1)) * 4;
+          runner.vel.y = 5.8;
+          runner.grounded = false;
+          runner.tumbleTimer = 0.36;
+        }
         if (runner.state.isPlayer) soundEngine.playBounce();
       }
     }
@@ -2312,11 +2536,16 @@ export class TumbleGameEngine {
       const dSq = dx * dx + dy * dy + dz * dz;
       if (dSq < hitR * hitR && dSq > 0.001) {
         const d = Math.sqrt(dSq);
-        runner.vel.x = (dx / d) * 15.5;
-        runner.vel.z = (dz / d) * 12;
-        runner.vel.y = 6.2;
-        runner.grounded = false;
-        runner.tumbleTimer = 0.4;
+        if (shielded) {
+          runner.vel.x = (dx / d) * 3.5;
+          runner.vel.z = (dz / d) * 3.5;
+        } else {
+          runner.vel.x = (dx / d) * 15.5;
+          runner.vel.z = (dz / d) * 12;
+          runner.vel.y = 6.2;
+          runner.grounded = false;
+          runner.tumbleTimer = 0.4;
+        }
         if (runner.state.isPlayer) soundEngine.playBounce();
       }
     }
@@ -2333,15 +2562,60 @@ export class TumbleGameEngine {
       runner.state.finishTimeMs = Math.round(this.roundElapsed * 1000);
       this.qualifiedCount += 1;
       runner.state.roundRank = this.qualifiedCount;
-      const pts = Math.max(20, 105 - (this.qualifiedCount - 1) * 6);
-      runner.state.roundScore = pts;
 
       if (runner.state.isPlayer) {
         this.roundBestRaceMs = runner.state.finishTimeMs;
         soundEngine.playQualify();
-        this.statusBanner = `통과! ${this.qualifiedCount}위로 결승선 도착 (+${pts}점)`;
+        this.statusBanner = `통과! ${this.qualifiedCount}위로 결승선 도착!`;
         this.statusBannerTimer = 3.0;
         this.flushLocalMotion();
+      }
+    }
+
+    // Map Power-Up Items (available across all 5 stages!)
+    for (const item of stage.powerUps) {
+      if (!item.active) continue;
+      const dx = runner.pos.x - item.x;
+      const dy = runner.pos.y + 0.9 - item.y;
+      const dz = runner.pos.z - item.z;
+      if (dx * dx + dy * dy + dz * dz <= item.radius * item.radius) {
+        item.active = false;
+        item.respawnTimer = item.type === 'shockwave' ? 13 : 11;
+        item.mesh.visible = false;
+
+        if (item.type === 'speed') {
+          runner.speedTimer = 4.5;
+          if (runner.state.isPlayer) {
+            soundEngine.playPowerUp('speed');
+            this.statusBanner = '⚡ 터보 부스트 발동! (4.5초 이동 속도 UP)';
+            this.statusBannerTimer = 1.9;
+          }
+        } else if (item.type === 'jump') {
+          runner.jumpTimer = 5.5;
+          if (runner.state.isPlayer) {
+            soundEngine.playPowerUp('jump');
+            this.statusBanner = '🪶 슈퍼 점프 발동! (5.5초 점프력 UP)';
+            this.statusBannerTimer = 1.9;
+          }
+        } else if (item.type === 'shield') {
+          runner.shieldTimer = 6.0;
+          if (runner.state.isPlayer) {
+            soundEngine.playPowerUp('shield');
+            this.statusBanner = '🛡️ 무적 방패 활성화! (6초 장애물·충격 방어)';
+            this.statusBannerTimer = 1.9;
+          }
+        } else if (item.type === 'star') {
+          runner.itemBonusScore += 20;
+          runner.state.roundScore += 20;
+          if (runner.state.isPlayer) {
+            soundEngine.playPowerUp('star');
+            this.statusBanner = '⭐ 보너스 스타 획득! (+20점)';
+            this.statusBannerTimer = 1.6;
+            this.flushLocalMotion();
+          }
+        } else if (item.type === 'shockwave') {
+          this.triggerShockwave(runner);
+        }
       }
     }
 
@@ -2374,7 +2648,6 @@ export class TumbleGameEngine {
         runner.state.grabbedCrown = true;
         runner.state.finished = true;
         runner.state.finishTimeMs = Math.round(this.roundElapsed * 1000);
-        runner.state.roundScore += 150;
         runner.state.roundRank = 1;
         this.qualifiedCount += 1;
         if (runner.state.isPlayer) {
@@ -2626,9 +2899,14 @@ export class TumbleGameEngine {
     this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camTargetPos.z, 7.5, dt);
     this.camera.lookAt(_camLookTarget);
 
-    // Subtle FOV widen during dive or high speed
+    // Subtle FOV widen during dive, Turbo Boost, or high speed
     const speed = Math.hypot(targetRunner.vel.x, targetRunner.vel.z);
-    const targetFov = targetRunner.diveTimer > 0 ? 63 : 56 + Math.min(5, Math.max(0, speed - 9) * 0.9);
+    const targetFov =
+      targetRunner.speedTimer > 0
+        ? 64
+        : targetRunner.diveTimer > 0
+        ? 63
+        : 56 + Math.min(5, Math.max(0, speed - 9) * 0.9);
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 7, dt);
       this.camera.updateProjectionMatrix();
@@ -2653,18 +2931,22 @@ export class TumbleGameEngine {
         shouldEnd = true;
       } else if (
         !this.isClassroomRoom &&
-        config.mode === 'solo_knockout' &&
         finishedRunners.some((r) => r.state.isPlayer) &&
         this.roundElapsed > 8 &&
-        this.qualifiedCount >= Math.max(1, this.qualifyQuota - 2) &&
-        this.roundTimeLeft > 6
+        this.roundTimeLeft > 6 &&
+        (config.mode !== 'solo_knockout' ||
+          this.qualifiedCount >= Math.max(1, this.qualifyQuota - 2))
       ) {
-        // Speed up waiting time slightly in local solo mode once player already qualified
+        // Speed up waiting time slightly in local solo mode once player already finished
         this.roundTimeLeft = Math.min(this.roundTimeLeft, 5.5);
       }
     } else if (stageMeta.category === 'survival') {
       if (config.mode === 'solo_knockout') {
         if (aliveRunners.length <= this.qualifyQuota || aliveRunners.length <= 1) {
+          shouldEnd = true;
+        }
+      } else if (config.mode === 'solo_cumulative') {
+        if (aliveRunners.length <= 1) {
           shouldEnd = true;
         }
       } else {
@@ -2709,15 +2991,17 @@ export class TumbleGameEngine {
   private computeTeamStandings(): TeamStanding[] {
     if (!this.config || this.config.mode !== 'team_cumulative') return [];
     const standings: TeamStanding[] = [];
-    for (let tid = 0; tid < this.config.teamCount; tid++) {
+    const count = Math.max(2, Math.min(TEAMS.length, this.config.teamCount));
+    for (let tid = 0; tid < count; tid++) {
+      const teamMeta = TEAMS[tid];
       const members = this.participants.filter((p) => p.teamId === tid);
       const roundScore = members.reduce((s, m) => s + m.roundScore, 0);
       const cumulativeScore = members.reduce((s, m) => s + m.cumulativeScore, 0);
       const aliveCount = members.filter((m) => !m.eliminated).length;
       standings.push({
         teamId: tid,
-        name: TEAMS[tid].name,
-        hex: TEAMS[tid].hex,
+        name: teamMeta.name,
+        hex: teamMeta.hex,
         roundScore,
         cumulativeScore,
         aliveCount,
@@ -2739,51 +3023,99 @@ export class TumbleGameEngine {
 
     const stageMeta = STAGE_MAP[this.activeStage.stageId];
     const isFinalRound = this.currentRoundIdx === this.playlist.length - 1;
+    const activeRunners = this.runners;
+    const activeCount = activeRunners.length;
+    const activeOrderMap = new Map<string, number>();
 
-    // Finalize scores for unfinished runners
-    for (const r of this.runners) {
-      if (stageMeta.category === 'race' && !r.state.finished) {
-        const progress = THREE.MathUtils.clamp(-r.pos.z / Math.abs(this.activeStage.finishZ || 140), 0, 0.95);
-        r.state.roundScore = Math.round(progress * 18);
-      } else if (stageMeta.category === 'survival' && !r.state.eliminated) {
-        r.state.roundScore += 65; // survival completion bonus
-      }
-    }
-
-    // Rank this round's runners
-    const rankedRunners = [...this.runners].sort((a, b) => {
+    // 1. Strict deterministic per-round ranking among participants who played THIS round
+    const rankedRunners = [...activeRunners].sort((a, b) => {
       if (a.state.grabbedCrown !== b.state.grabbedCrown) return a.state.grabbedCrown ? -1 : 1;
       if (stageMeta.category === 'race') {
         if (a.state.finished !== b.state.finished) return a.state.finished ? -1 : 1;
         if (a.state.finished && b.state.finished) {
-          return (a.state.finishTimeMs || 999999) - (b.state.finishTimeMs || 999999);
+          const tDiff = (a.state.finishTimeMs ?? 999999) - (b.state.finishTimeMs ?? 999999);
+          if (tDiff !== 0) return tDiff;
         }
-        return a.pos.z - b.pos.z;
+        if (Math.abs(a.pos.z - b.pos.z) > 0.05) return a.pos.z - b.pos.z;
+        return b.state.roundScore - a.state.roundScore;
       }
       if (stageMeta.category === 'survival') {
         if (a.state.eliminated !== b.state.eliminated) return a.state.eliminated ? 1 : -1;
-        return b.state.survivedSec - a.state.survivedSec;
+        if (!a.state.eliminated) {
+          // Survivors: higher floor (Hex-A-Drop) or higher item bonus ranks ahead
+          if (Math.abs(b.pos.y - a.pos.y) > 1.5) return b.pos.y - a.pos.y;
+          return b.state.roundScore - a.state.roundScore;
+        }
+        // Eliminated during survival: longer survival time ranks ahead
+        if (Math.abs(b.state.survivedSec - a.state.survivedSec) > 0.01) {
+          return b.state.survivedSec - a.state.survivedSec;
+        }
+        return b.state.roundScore - a.state.roundScore;
       }
-      return b.state.roundScore - a.state.roundScore;
+      // Crown Blitz / Points Final: collected rings + item points, tie-break by height
+      if (b.state.roundScore !== a.state.roundScore) return b.state.roundScore - a.state.roundScore;
+      return b.pos.y - a.pos.y;
     });
 
     rankedRunners.forEach((r, idx) => {
-      r.state.roundRank = idx + 1;
+      activeOrderMap.set(r.state.id, idx);
+    });
+
+    // 2. Unified monotonic, round-scaled scoring formula (identical for host, remote students, and bots)
+    // Round weight increases +25% each round so surviving deeper into the tournament is clearly rewarded.
+    const roundWeight = 1 + this.currentRoundIdx * 0.25;
+    const finishDist = Math.abs(this.activeStage.finishZ || 140);
+
+    rankedRunners.forEach((r, idx) => {
+      const placementRatio = activeCount <= 1 ? 1 : (activeCount - 1 - idx) / (activeCount - 1);
+      // 1st gets 100 * roundWeight, last active gets 30 * roundWeight
+      const placementPts = Math.round((30 + placementRatio * 70) * roundWeight);
+      const collectedBonus = Math.max(0, r.state.roundScore);
+
+      if (stageMeta.category === 'race') {
+        const progress = THREE.MathUtils.clamp(-r.pos.z / finishDist, 0, 0.95);
+        const completionBonus = r.state.finished ? 25 : Math.round(progress * 15);
+        const starBonus = Math.min(100, collectedBonus);
+        r.state.roundScore = placementPts + completionBonus + starBonus;
+      } else if (stageMeta.category === 'survival') {
+        const survivalBonus = r.state.eliminated
+          ? Math.min(20, Math.round(r.state.survivedSec * 0.4))
+          : 30;
+        const starBonus = Math.min(100, collectedBonus);
+        r.state.roundScore = placementPts + survivalBonus + starBonus;
+      } else {
+        // Crown Blitz: collected rings/stars + 50% placement score + 120 crown victory bonus
+        const crownBonus = r.state.grabbedCrown ? 120 : 0;
+        r.state.roundScore = collectedBonus + Math.round(placementPts * 0.5) + crownBonus;
+      }
+
       r.state.cumulativeScore += r.state.roundScore;
     });
 
-    // Apply elimination rules
+    // 3. Apply qualification / elimination rules & record exact eliminatedRound
     if (this.config.mode === 'solo_knockout') {
+      const aliveCountInRound = rankedRunners.filter((r) => !r.state.eliminated).length;
       rankedRunners.forEach((r, idx) => {
+        let shouldEliminate = false;
         if (stageMeta.category === 'survival') {
-          if (idx >= this.qualifyQuota || r.state.eliminated) {
-            r.state.eliminated = true;
+          if (aliveCountInRound > 0) {
+            shouldEliminate = idx >= this.qualifyQuota || r.state.eliminated;
+          } else {
+            // Edge case: everyone fell simultaneously — top qualifyQuota by survival time advance
+            shouldEliminate = idx >= this.qualifyQuota;
           }
         } else {
-          if (idx >= this.qualifyQuota) {
-            r.state.eliminated = true;
-          }
+          shouldEliminate = idx >= this.qualifyQuota;
         }
+        r.state.eliminated = shouldEliminate;
+        if (shouldEliminate && r.state.eliminatedRound === undefined) {
+          r.state.eliminatedRound = this.currentRoundIdx + 1;
+        }
+      });
+    } else if (this.config.mode === 'solo_cumulative') {
+      // Solo Cumulative Mode: NO elimination between rounds — revive survival fallers for the next round
+      rankedRunners.forEach((r) => {
+        r.state.eliminated = false;
       });
     } else {
       // Team Cumulative Mode: revive runners who fell in survival unless their team gets eliminated
@@ -2799,15 +3131,67 @@ export class TumbleGameEngine {
             .filter((p) => p.teamId === worstTeam.teamId)
             .forEach((p) => {
               p.eliminated = true;
+              if (p.eliminatedRound === undefined) {
+                p.eliminatedRound = this.currentRoundIdx + 1;
+              }
             });
         }
       }
     }
 
+    // 4. Compute strict global total-order ranking (1..N without collisions across ALL participants)
+    const currentRoundNumber = this.currentRoundIdx + 1;
+    const globallyOrdered = [...this.participants].sort((a, b) => {
+      if (this.config!.mode === 'solo_knockout') {
+        // Tier 1: Survivors/qualified players first
+        if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
+        if (!a.eliminated) {
+          const ordA = activeOrderMap.get(a.id) ?? 9999;
+          const ordB = activeOrderMap.get(b.id) ?? 9999;
+          if (ordA !== ordB) return ordA - ordB;
+          return b.cumulativeScore - a.cumulativeScore;
+        }
+        // Tier 2: Players eliminated in LATER rounds always rank above those eliminated in EARLIER rounds
+        const elimRoundA = a.eliminatedRound ?? 0;
+        const elimRoundB = b.eliminatedRound ?? 0;
+        if (elimRoundA !== elimRoundB) return elimRoundB - elimRoundA;
+        // Tier 3: Within the same elimination round, use this round's order if eliminated now, else cumulativeScore
+        if (elimRoundA === currentRoundNumber) {
+          const ordA = activeOrderMap.get(a.id) ?? 9999;
+          const ordB = activeOrderMap.get(b.id) ?? 9999;
+          if (ordA !== ordB) return ordA - ordB;
+        }
+        if (b.cumulativeScore !== a.cumulativeScore) return b.cumulativeScore - a.cumulativeScore;
+        return a.roundRank - b.roundRank;
+      }
+
+      if (this.config!.mode === 'solo_cumulative') {
+        // Solo Cumulative: strict cumulativeScore descending, tie-break by current round placement
+        if (b.cumulativeScore !== a.cumulativeScore) return b.cumulativeScore - a.cumulativeScore;
+        const ordA = activeOrderMap.get(a.id) ?? 9999;
+        const ordB = activeOrderMap.get(b.id) ?? 9999;
+        if (ordA !== ordB) return ordA - ordB;
+        return b.roundScore - a.roundScore;
+      }
+
+      // Team cumulative mode: active round order first, then cumulative score
+      const ordA = activeOrderMap.get(a.id);
+      const ordB = activeOrderMap.get(b.id);
+      if (ordA !== undefined && ordB !== undefined && ordA !== ordB) return ordA - ordB;
+      if (ordA !== undefined && ordB === undefined) return -1;
+      if (ordA === undefined && ordB !== undefined) return 1;
+      return b.cumulativeScore - a.cumulativeScore;
+    });
+
+    globallyOrdered.forEach((p, idx) => {
+      p.roundRank = idx + 1;
+    });
+    this.participants = globallyOrdered;
+
     const playerState = this.participants.find((p) => p.isPlayer);
     const teamStandings = this.computeTeamStandings();
 
-    let winnerName = rankedRunners[0]?.state.name || '우승자';
+    let winnerName = globallyOrdered[0]?.name || '우승자';
     let winnerTeamId: number | null = null;
     let playerWonCrown = false;
 
@@ -2866,9 +3250,10 @@ export class TumbleGameEngine {
     const playerState = this.participants.find((p) => p.isPlayer);
     const stageId = this.activeStage?.stageId || 'obstacle_sprint';
 
-    // Compute live player rank
-    let liveRank = 1;
-    if (playerRunner && this.activeStage) {
+    // Compute live player rank during play; use authoritative roundRank after finish
+    let liveRank = playerState?.roundRank || 1;
+    if (this.phase === 'playing' && playerRunner && this.activeStage) {
+      liveRank = 1;
       const cat = STAGE_MAP[stageId].category;
       for (const other of this.runners) {
         if (other === playerRunner) continue;
@@ -2889,6 +3274,36 @@ export class TumbleGameEngine {
         } else {
           if (other.state.roundScore > playerRunner.state.roundScore) liveRank++;
         }
+      }
+    }
+
+    // Active power-up buff HUD indicator
+    let activeBuff: ActiveBuffHud | null = null;
+    if (this.phase === 'playing' && playerRunner) {
+      if (playerRunner.shieldTimer > 0) {
+        activeBuff = {
+          type: 'shield',
+          label: '무적 방패',
+          colorHex: '#38bdf8',
+          remainingSec: playerRunner.shieldTimer,
+          durationSec: 6.0,
+        };
+      } else if (playerRunner.speedTimer > 0) {
+        activeBuff = {
+          type: 'speed',
+          label: '터보 부스트',
+          colorHex: '#22d3ee',
+          remainingSec: playerRunner.speedTimer,
+          durationSec: 4.5,
+        };
+      } else if (playerRunner.jumpTimer > 0) {
+        activeBuff = {
+          type: 'jump',
+          label: '슈퍼 점프',
+          colorHex: '#34d399',
+          remainingSec: playerRunner.jumpTimer,
+          durationSec: 5.5,
+        };
       }
     }
 
@@ -2933,6 +3348,7 @@ export class TumbleGameEngine {
       playerCumulativeScore: (playerState?.cumulativeScore || 0) + (this.phase === 'playing' ? playerState?.roundScore || 0 : 0),
       playerTeamId: playerState?.teamId ?? null,
       diveCooldownRatio: playerRunner ? Math.min(1, playerRunner.diveCooldown / 1.15) : 0,
+      activeBuff,
       teamStandings: this.computeTeamStandings(),
       statusBanner: this.statusBanner,
       isSpectator: this.isSpectator,

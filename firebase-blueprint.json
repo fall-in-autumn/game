@@ -177,7 +177,7 @@
         },
         "mode": {
           "type": "string",
-          "enum": ["solo_knockout", "team_cumulative"]
+          "enum": ["solo_knockout", "solo_cumulative", "team_cumulative"]
         },
         "roundCount": {
           "type": "integer"
@@ -234,7 +234,7 @@
         },
         "mode": {
           "type": "string",
-          "enum": ["solo_knockout", "team_cumulative"]
+          "enum": ["solo_knockout", "solo_cumulative", "team_cumulative"]
         },
         "roundCount": {
           "type": "integer"
@@ -462,7 +462,7 @@
         },
         "mode": {
           "type": "string",
-          "enum": ["solo_knockout", "team_cumulative"]
+          "enum": ["solo_knockout", "solo_cumulative", "team_cumulative"]
         },
         "isFinalRound": { "type": "boolean" },
         "winnerName": { "type": "string", "minLength": 1, "maxLength": 32 },

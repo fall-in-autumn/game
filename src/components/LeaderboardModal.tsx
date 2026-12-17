@@ -284,7 +284,11 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
                             {m.wonCrown ? '우승' : `${m.placement}위`}
                           </span>
                           <span className="text-slate-300">
-                            {m.mode === 'team_cumulative' ? `팀전 (${m.teamName})` : '개인 탈락전'}
+                            {m.mode === 'team_cumulative'
+                              ? `팀전 (${m.teamName})`
+                              : m.mode === 'solo_cumulative'
+                              ? '개인 누적 점수전'
+                              : '개인 탈락전'}
                           </span>
                           <span className="text-slate-500">·</span>
                           <span className="text-xs text-slate-400">{m.roundCount}라운드</span>

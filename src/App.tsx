@@ -23,6 +23,7 @@ import {
   DEFAULT_MATCH_CONFIG,
   GamePhase,
   HudSnapshot,
+  MatchConfig,
   RoundSummary,
   TEAMS,
   UserProfileDoc,
@@ -54,31 +55,47 @@ interface PortalRoute {
   initialCode: string;
 }
 
+function normalizeDigits(raw: string): string {
+  return raw
+    .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/[^0-9]/g, '');
+}
+
 function parsePortalRoute(): PortalRoute {
   const pathname = window.location.pathname.toLowerCase();
   const params = new URLSearchParams(window.location.search);
   const hash = window.location.hash || '';
   const hashQueryIdx = hash.indexOf('?');
-  const hashParams =
-    hashQueryIdx >= 0 ? new URLSearchParams(hash.slice(hashQueryIdx + 1)) : null;
+  const hashRawQuery =
+    hashQueryIdx >= 0
+      ? hash.slice(hashQueryIdx + 1)
+      : hash.includes('=')
+      ? hash.replace(/^#\/?/, '')
+      : '';
+  const hashParams = hashRawQuery ? new URLSearchParams(hashRawQuery) : null;
 
   const rawCode = params.get('code') || hashParams?.get('code') || '';
-  const queryCode = rawCode.replace(/[^0-9]/g, '').slice(0, 6);
+  const queryCode = normalizeDigits(rawCode).slice(0, 6);
   const roleParam = (params.get('role') || hashParams?.get('role') || '').toLowerCase();
   const hashPath = (hashQueryIdx >= 0 ? hash.slice(0, hashQueryIdx) : hash).toLowerCase();
 
+  const joinPathMatch = pathname.match(/\/join\/([0-9]{6})/i);
+  if (joinPathMatch) {
+    return { portal: 'student', initialCode: joinPathMatch[1].slice(0, 6) };
+  }
+  const hashJoinMatch = hashPath.match(/^#\/?join\/([0-9]{6})/i);
+  if (hashJoinMatch) {
+    return { portal: 'student', initialCode: hashJoinMatch[1].slice(0, 6) };
+  }
+
   if (
     roleParam === 'student' ||
-    pathname.startsWith('/student') ||
-    hashPath.startsWith('#/student')
+    queryCode.length === 6 ||
+    /\/student\/?$/i.test(pathname) ||
+    /^#\/?student\b/i.test(hashPath) ||
+    /\/join\/?$/i.test(pathname) ||
+    /^#\/?join\b/i.test(hashPath)
   ) {
-    return { portal: 'student', initialCode: queryCode };
-  }
-  const joinMatch = pathname.match(/^\/join\/([0-9]{6})/i);
-  if (joinMatch) {
-    return { portal: 'student', initialCode: joinMatch[1].slice(0, 6) };
-  }
-  if (pathname === '/join' || hashPath.startsWith('#/join')) {
     return { portal: 'student', initialCode: queryCode };
   }
   return { portal: 'teacher', initialCode: '' };
@@ -141,6 +158,7 @@ export default function App() {
     teacherMode: 'spectator',
     fillWithBots: true,
   });
+  const [soloConfig, setSoloConfig] = useState<MatchConfig>({ ...DEFAULT_MATCH_CONFIG });
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const [myClientId, setMyClientId] = useState<string | null>(null);
   const [roomConnected, setRoomConnected] = useState(false);
@@ -164,11 +182,16 @@ export default function App() {
 
   const profileRef = useRef<UserProfileDoc | null>(null);
   const guestRef = useRef<GuestStore>(guestStore);
+  const soloConfigRef = useRef<MatchConfig>(soloConfig);
   const roomRef = useRef<RoomSnapshot | null>(null);
   const myClientIdRef = useRef<string | null>(null);
   const phaseRef = useRef<GamePhase>('lobby');
   const matchBestRaceMsRef = useRef<number | null>(null);
   const matchRoundsQualifiedRef = useRef<number>(0);
+
+  useEffect(() => {
+    soloConfigRef.current = soloConfig;
+  }, [soloConfig]);
 
   useEffect(() => {
     profileRef.current = profile;
@@ -190,13 +213,17 @@ export default function App() {
     phaseRef.current = phase;
   }, [phase]);
 
-  // Listen to browser navigation between /teacher and /student
+  // Listen to browser navigation (popstate & hashchange) between teacher and student portals
   useEffect(() => {
-    const handlePopState = () => {
+    const handleRouteChange = () => {
       setRouteState(parsePortalRoute());
     };
-    window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
+    window.addEventListener('popstate', handleRouteChange);
+    window.addEventListener('hashchange', handleRouteChange);
+    return () => {
+      window.removeEventListener('popstate', handleRouteChange);
+      window.removeEventListener('hashchange', handleRouteChange);
+    };
   }, []);
 
   const currentAppearance: CharacterAppearance = profile
@@ -461,7 +488,12 @@ export default function App() {
               ...prev,
               crowns: prev.crowns + (summary.playerWonCrown ? 1 : 0),
               totalScore: prev.totalScore + summary.playerCumulativeScore,
-              soloWins: prev.soloWins + (summary.playerWonCrown && summary.mode === 'solo_knockout' ? 1 : 0),
+              soloWins:
+                prev.soloWins +
+                (summary.playerWonCrown &&
+                (summary.mode === 'solo_knockout' || summary.mode === 'solo_cumulative')
+                  ? 1
+                  : 0),
               teamWins: prev.teamWins + (summary.playerWonCrown && summary.mode === 'team_cumulative' ? 1 : 0),
               matchesPlayed: prev.matchesPlayed + 1,
               bestRaceMs:
@@ -515,10 +547,9 @@ export default function App() {
       setMyClientId(null);
     }
     setRoomError(null);
-    const cleanPath = window.location.pathname.replace(
-      /\/(student|teacher|join(\/[^/]*)?)\/?$/i,
-      '/'
-    );
+    const cleanPath = window.location.pathname
+      .replace(/\/index\.html$/i, '/')
+      .replace(/\/(student|teacher|join(\/[^/]*)?)\/?$/i, '/');
     const basePath = cleanPath.endsWith('/') ? cleanPath : `${cleanPath}/`;
     const nextUrl = nextPortal === 'student' ? `${basePath}?role=student` : basePath;
     window.history.pushState({}, '', nextUrl);
@@ -542,26 +573,73 @@ export default function App() {
     engineRef.current?.enterLobby();
   }, []);
 
+  const handleStartSoloMatch = useCallback(
+    (nickname: string, config: MatchConfig) => {
+      const cleanName = sanitizeDisplayName(nickname);
+      if (!profileRef.current) {
+        const nextGuest = { ...guestRef.current, displayName: cleanName };
+        saveGuestStore(nextGuest);
+        setGuestStore(nextGuest);
+      }
+      engineRef.current?.updatePlayerProfile(currentAppearance, cleanName);
+      setSoloConfig(config);
+      soloConfigRef.current = config;
+      setActiveModal('none');
+      setRoundSummary(null);
+      matchBestRaceMsRef.current = null;
+      matchRoundsQualifiedRef.current = 0;
+      engineRef.current?.startTournament(config);
+    },
+    [currentAppearance]
+  );
+
   const handleNextRound = useCallback(() => {
     soundEngine.playClick();
     setRoundSummary(null);
-    if (roomRef.current && myClientIdRef.current === roomRef.current.hostClientId) {
-      roomClientRef.current?.nextRound();
+    if (roomRef.current) {
+      if (myClientIdRef.current === roomRef.current.hostClientId) {
+        roomClientRef.current?.nextRound();
+      }
+    } else {
+      engineRef.current?.startNextRound();
     }
   }, []);
 
   const handleShowPodium = useCallback(() => {
     soundEngine.playClick();
-    if (roomRef.current && myClientIdRef.current === roomRef.current.hostClientId) {
-      roomClientRef.current?.showPodium();
+    if (roomRef.current) {
+      if (myClientIdRef.current === roomRef.current.hostClientId) {
+        roomClientRef.current?.showPodium();
+      }
+    } else {
+      engineRef.current?.enterPodium();
     }
   }, []);
 
   const handleRematch = useCallback(() => {
     soundEngine.playClick();
-    if (roomRef.current && myClientIdRef.current === roomRef.current.hostClientId) {
-      roomClientRef.current?.startGame();
+    if (roomRef.current) {
+      if (myClientIdRef.current === roomRef.current.hostClientId) {
+        roomClientRef.current?.startGame();
+      }
+    } else {
+      setRoundSummary(null);
+      matchBestRaceMsRef.current = null;
+      matchRoundsQualifiedRef.current = 0;
+      engineRef.current?.startTournament(soloConfigRef.current);
     }
+  }, []);
+
+  const handleKickMember = useCallback((clientId: string) => {
+    roomClientRef.current?.kickMember(clientId);
+    engineRef.current?.removeDisconnectedParticipant(clientId);
+  }, []);
+
+  const handleKickDisconnected = useCallback(() => {
+    const kickedIds = roomClientRef.current?.kickDisconnectedMembers() ?? [];
+    kickedIds.forEach((cid) => {
+      engineRef.current?.removeDisconnectedParticipant(cid);
+    });
   }, []);
 
   const handleCreateRoom = useCallback(
@@ -712,10 +790,13 @@ export default function App() {
       {/* Lobby Top Bar: Strict 3-Zone Contract */}
       {isLobby && (
         <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-8 px-5 py-4 sm:px-8">
-          {/* Zone 1: Single-line Brand Wordmark + Portal Label */}
-          <div className="hud-panel pointer-events-auto flex items-center gap-2.5 rounded-xl px-4 py-2">
+          {/* Zone 1: Single-line Brand Wordmark + Creator Credit + Portal Label */}
+          <div className="hud-panel pointer-events-auto flex items-center gap-2 rounded-xl px-4 py-2">
             <span className="font-display text-lg font-black tracking-tight text-white whitespace-nowrap shrink-0">
               텀블 로얄
+            </span>
+            <span className="rounded-md bg-amber-400/15 px-1.5 py-0.5 text-[11px] font-extrabold text-amber-300 whitespace-nowrap shrink-0">
+              by 의리T
             </span>
             <span className="text-slate-500" aria-hidden="true">·</span>
             <span
@@ -899,12 +980,17 @@ export default function App() {
           onSignOut={handleSignOut}
           teacherDraftSettings={teacherDraftSettings}
           onChangeTeacherDraft={setTeacherDraftSettings}
+          soloConfig={soloConfig}
+          onChangeSoloConfig={setSoloConfig}
+          onStartSoloMatch={handleStartSoloMatch}
           onCreateRoom={handleCreateRoom}
           onJoinRoom={handleJoinRoom}
           onLeaveRoom={handleLeaveRoom}
           onUpdateSettings={handleUpdateRoomSettings}
           onUpdateNickname={handleUpdateRoomNickname}
-          onKickMember={(cid) => roomClientRef.current?.kickMember(cid)}
+          onShuffleTeams={() => roomClientRef.current?.shuffleTeams()}
+          onKickMember={handleKickMember}
+          onKickDisconnected={handleKickDisconnected}
           onStartGame={() => roomClientRef.current?.startGame()}
           onOpenWardrobe={() => setActiveModal('wardrobe')}
           onNavigatePortal={handleNavigatePortal}
@@ -987,6 +1073,13 @@ export default function App() {
         <GameHud
           hud={hud}
           roomCode={room?.roomCode || null}
+          isRoomHost={isRoomHost}
+          disconnectedMembers={
+            room
+              ? room.members.filter((m) => m.role === 'student' && !m.connected)
+              : []
+          }
+          onKickMember={handleKickMember}
           bgmEnabled={bgmEnabled}
           muted={muted}
           onToggleBgm={toggleBgm}

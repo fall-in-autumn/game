@@ -1,36 +1,30 @@
 import React, { useEffect, useState } from 'react';
-import { Check, ChevronDown, Shuffle } from 'lucide-react';
+import { Check, ChevronDown, Minus, Plus, Shuffle } from 'lucide-react';
 import { soundEngine } from '../game/audio';
 import {
+  GameMode,
+  MAX_TEAMS,
   MatchConfig,
+  MIN_TEAMS,
   RoundCount,
   STAGE_MAP,
   StageId,
   STAGES,
+  TEAMS,
 } from '../game/types';
 
 interface MatchSettingsControlsProps {
   config: MatchConfig;
   onChangeConfig: (next: MatchConfig) => void;
+  onShuffleTeams?: () => void;
   disabled?: boolean;
   compact?: boolean;
-}
-
-type ModeDropdownValue =
-  | 'solo_knockout'
-  | 'team_2'
-  | 'team_4'
-  | 'team_4_elim';
-
-function getModeDropdownValue(config: MatchConfig): ModeDropdownValue {
-  if (config.mode === 'solo_knockout') return 'solo_knockout';
-  if (config.teamCount === 2) return 'team_2';
-  return config.teamElimination ? 'team_4_elim' : 'team_4';
 }
 
 export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
   config,
   onChangeConfig,
+  onShuffleTeams,
   disabled = false,
   compact = false,
 }) => {
@@ -42,32 +36,46 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
     }
   }, [config.roundCount, activeSlotIdx]);
 
-  const handleModeChange = (value: ModeDropdownValue) => {
+  const safeTeamCount = Math.max(MIN_TEAMS, Math.min(MAX_TEAMS, Math.trunc(config.teamCount || 2)));
+
+  const handleModeChange = (mode: GameMode) => {
     soundEngine.playClick();
-    if (value === 'solo_knockout') {
-      onChangeConfig({ ...config, mode: 'solo_knockout', teamElimination: false });
-    } else if (value === 'team_2') {
+    if (mode === 'team_cumulative') {
       onChangeConfig({
         ...config,
         mode: 'team_cumulative',
-        teamCount: 2,
-        teamElimination: false,
-      });
-    } else if (value === 'team_4') {
-      onChangeConfig({
-        ...config,
-        mode: 'team_cumulative',
-        teamCount: 4,
-        teamElimination: false,
+        teamCount: safeTeamCount,
+        teamElimination:
+          config.roundCount > 1 && safeTeamCount >= 3 ? config.teamElimination : false,
       });
     } else {
       onChangeConfig({
         ...config,
-        mode: 'team_cumulative',
-        teamCount: 4,
-        teamElimination: true,
+        mode,
+        teamElimination: false,
       });
     }
+  };
+
+  const handleTeamCountChange = (delta: number) => {
+    if (disabled) return;
+    const nextCount = Math.max(MIN_TEAMS, Math.min(MAX_TEAMS, safeTeamCount + delta));
+    if (nextCount === safeTeamCount) return;
+    soundEngine.playClick();
+    onChangeConfig({
+      ...config,
+      teamCount: nextCount,
+      teamElimination: config.roundCount > 1 && nextCount >= 3 ? config.teamElimination : false,
+    });
+  };
+
+  const handleTeamEliminationToggle = () => {
+    if (disabled || config.roundCount <= 1 || safeTeamCount < 3) return;
+    soundEngine.playClick();
+    onChangeConfig({
+      ...config,
+      teamElimination: !config.teamElimination,
+    });
   };
 
   const handleRoundCountChange = (roundCount: RoundCount) => {
@@ -80,7 +88,10 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
       ...config,
       roundCount,
       selectedStages: nextStages,
-      teamElimination: roundCount > 1 ? config.teamElimination : false,
+      teamElimination:
+        config.mode === 'team_cumulative' && roundCount > 1 && safeTeamCount >= 3
+          ? config.teamElimination
+          : false,
     });
   };
 
@@ -130,16 +141,13 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
           <div className="relative">
             <select
               disabled={disabled}
-              value={getModeDropdownValue(config)}
-              onChange={(e) => handleModeChange(e.target.value as ModeDropdownValue)}
+              value={config.mode}
+              onChange={(e) => handleModeChange(e.target.value as GameMode)}
               className="w-full appearance-none rounded-xl border border-white/15 bg-slate-950 py-2.5 pl-3 pr-9 text-xs font-bold text-white outline-none transition-colors hover:border-amber-400/60 focus:border-amber-400 disabled:opacity-60"
             >
               <option value="solo_knockout">개인 탈락전</option>
-              <option value="team_2">팀 누적 점수전 (2팀)</option>
-              <option value="team_4">팀 누적 점수전 (4팀)</option>
-              {config.roundCount > 1 && (
-                <option value="team_4_elim">팀 누적 점수전 (4팀 · 팀 탈락전)</option>
-              )}
+              <option value="solo_cumulative">개인 누적 점수전</option>
+              <option value="team_cumulative">팀 누적 점수전</option>
             </select>
             <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           </div>
@@ -183,6 +191,85 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
           </div>
         </label>
       </div>
+
+      {/* Team Count + Random Shuffle Bar when Team Mode is active */}
+      {config.mode === 'team_cumulative' && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-white/10 bg-slate-950/85 px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-[11px] font-bold text-slate-300">팀 개수 ({MIN_TEAMS}~{MAX_TEAMS}팀)</span>
+            <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-slate-900 p-0.5">
+              <button
+                type="button"
+                disabled={disabled || safeTeamCount <= MIN_TEAMS}
+                onClick={() => handleTeamCountChange(-1)}
+                aria-label="팀 줄이기"
+                className="flex h-7 w-7 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-slate-800 hover:text-white disabled:opacity-35"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <span className="font-mono-num min-w-[42px] text-center text-xs font-black text-amber-400">
+                {safeTeamCount}팀
+              </span>
+              <button
+                type="button"
+                disabled={disabled || safeTeamCount >= MAX_TEAMS}
+                onClick={() => handleTeamCountChange(1)}
+                aria-label="팀 추가"
+                className="flex h-7 items-center gap-0.5 rounded-md bg-amber-500/20 px-2 text-[11px] font-extrabold text-amber-300 transition-colors hover:bg-amber-500/30 disabled:opacity-35"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                팀 추가
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {TEAMS.slice(0, safeTeamCount).map((t) => (
+                <span
+                  key={t.id}
+                  className="flex items-center gap-1 rounded-md border border-white/10 bg-slate-900 px-1.5 py-0.5 text-[10px] font-bold text-slate-200"
+                >
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: t.hex }}
+                  />
+                  {t.name.replace(' 팀', '')}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {config.roundCount > 1 && safeTeamCount >= 3 && (
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={handleTeamEliminationToggle}
+                className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors whitespace-nowrap ${
+                  config.teamElimination
+                    ? 'border-rose-400/60 bg-rose-500/20 text-rose-200'
+                    : 'border-white/15 bg-slate-900 text-slate-400 hover:text-white'
+                }`}
+              >
+                하위 팀 탈락 {config.teamElimination ? 'ON' : 'OFF'}
+              </button>
+            )}
+
+            {onShuffleTeams && !disabled && (
+              <button
+                type="button"
+                onClick={() => {
+                  soundEngine.playClick();
+                  onShuffleTeams();
+                }}
+                className="flex items-center gap-1.5 rounded-lg border border-sky-400/50 bg-sky-500/20 px-3 py-1.5 text-[11px] font-extrabold text-sky-200 transition-colors hover:bg-sky-500/30 hover:text-white whitespace-nowrap"
+              >
+                <Shuffle className="h-3.5 w-3.5" />
+                팀 배치 섞기
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Row 2: Visible Stage List Picker when Manual Mode is active */}
       {config.stagePickMode === 'manual' && (

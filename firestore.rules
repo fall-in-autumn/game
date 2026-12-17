@@ -151,7 +151,7 @@ service cloud.firestore {
         && data.uid == userId
         && data.uid == request.auth.uid
         && isValidId(data.uid)
-        && data.mode is string && data.mode in ['solo_knockout', 'team_cumulative']
+        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative']
         && data.roundCount is int && data.roundCount in [1, 3, 5, 7]
         && data.placement is int && data.placement >= 1 && data.placement <= 20
         && isNonNegInt(data.earnedScore, 100000)
@@ -177,9 +177,9 @@ service cloud.firestore {
         && isValidRoomCode(data.roomCode)
         && isValidClientId(data.hostClientId)
         && data.status is string && data.status in ['waiting', 'playing', 'round_result', 'podium', 'closed']
-        && data.mode is string && data.mode in ['solo_knockout', 'team_cumulative']
+        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative']
         && data.roundCount is int && data.roundCount in [1, 3, 5, 7]
-        && data.teamCount is int && data.teamCount in [2, 4]
+        && data.teamCount is int && data.teamCount >= 2 && data.teamCount <= 8
         && data.teamElimination is bool
         && data.stagePickMode is string && data.stagePickMode in ['random', 'manual']
         && isValidStageList(data.selectedStages)
@@ -220,7 +220,7 @@ service cloud.firestore {
         && isHexColor(data.patternColor)
         && isValidVisor(data.visorStyle)
         && isValidHat(data.hatType)
-        && data.teamId is int && data.teamId >= -1 && data.teamId <= 3
+        && data.teamId is int && data.teamId >= -1 && data.teamId <= 7
         && data.kicked is bool
         && isValidCoord(data.x)
         && isValidCoord(data.y)
@@ -257,13 +257,13 @@ service cloud.firestore {
         && data.roundIndex is int && data.roundIndex >= 0 && data.roundIndex <= 6
         && data.totalRounds is int && data.totalRounds in [1, 3, 5, 7]
         && isValidStageId(data.stageId)
-        && data.mode is string && data.mode in ['solo_knockout', 'team_cumulative']
+        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative']
         && data.isFinalRound is bool
         && data.winnerName is string && data.winnerName.size() >= 1 && data.winnerName.size() <= 32
-        && data.winnerTeamId is int && data.winnerTeamId >= -1 && data.winnerTeamId <= 3
+        && data.winnerTeamId is int && data.winnerTeamId >= -1 && data.winnerTeamId <= 7
         && data.participants is list && data.participants.size() >= 1 && data.participants.size() <= 32
         && data.participants[0] is map
-        && data.teamStandings is list && data.teamStandings.size() <= 4
+        && data.teamStandings is list && data.teamStandings.size() <= 8
         && (data.teamStandings.size() == 0 || data.teamStandings[0] is map)
         && data.createdAt is timestamp;
     }

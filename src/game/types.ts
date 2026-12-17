@@ -80,7 +80,7 @@ export const STAGE_MAP: Record<StageId, StageMeta> = STAGES.reduce(
 );
 
 export type RoundCount = 1 | 3 | 5 | 7;
-export type GameMode = 'solo_knockout' | 'team_cumulative';
+export type GameMode = 'solo_knockout' | 'solo_cumulative' | 'team_cumulative';
 export type StagePickMode = 'random' | 'manual';
 export type PatternType = 'solid' | 'twotone' | 'stripe' | 'star';
 export type VisorStyle = 'classic' | 'happy' | 'cool' | 'wink';
@@ -122,17 +122,24 @@ export interface TeamDefinition {
   textClass: string;
 }
 
+export const MIN_TEAMS = 2;
+export const MAX_TEAMS = 8;
+
 export const TEAMS: TeamDefinition[] = [
   { id: 0, name: '레드 팀', shortName: 'RED', hex: '#ef4444', bgClass: 'bg-red-500', textClass: 'text-red-400' },
   { id: 1, name: '블루 팀', shortName: 'BLUE', hex: '#3b82f6', bgClass: 'bg-blue-500', textClass: 'text-blue-400' },
   { id: 2, name: '골드 팀', shortName: 'GOLD', hex: '#eab308', bgClass: 'bg-amber-400', textClass: 'text-amber-300' },
   { id: 3, name: '민트 팀', shortName: 'MINT', hex: '#14b8a6', bgClass: 'bg-teal-500', textClass: 'text-teal-300' },
+  { id: 4, name: '퍼플 팀', shortName: 'PURP', hex: '#a855f7', bgClass: 'bg-purple-500', textClass: 'text-purple-300' },
+  { id: 5, name: '오렌지 팀', shortName: 'ORNG', hex: '#f97316', bgClass: 'bg-orange-500', textClass: 'text-orange-300' },
+  { id: 6, name: '핑크 팀', shortName: 'PINK', hex: '#ec4899', bgClass: 'bg-pink-500', textClass: 'text-pink-300' },
+  { id: 7, name: '라임 팀', shortName: 'LIME', hex: '#84cc16', bgClass: 'bg-lime-500', textClass: 'text-lime-300' },
 ];
 
 export interface MatchConfig {
   roundCount: RoundCount;
   mode: GameMode;
-  teamCount: 2 | 4;
+  teamCount: number;
   teamElimination: boolean;
   stagePickMode: StagePickMode;
   selectedStages: StageId[];
@@ -147,6 +154,16 @@ export const DEFAULT_MATCH_CONFIG: MatchConfig = {
   selectedStages: ['obstacle_sprint', 'hex_drop', 'crown_blitz'],
 };
 
+export type PowerUpType = 'speed' | 'jump' | 'shield' | 'shockwave' | 'star';
+
+export interface ActiveBuffHud {
+  type: Exclude<PowerUpType, 'shockwave' | 'star'>;
+  label: string;
+  colorHex: string;
+  remainingSec: number;
+  durationSec: number;
+}
+
 export interface ParticipantState {
   id: string;
   name: string;
@@ -155,6 +172,7 @@ export interface ParticipantState {
   teamId: number | null;
   appearance: CharacterAppearance;
   eliminated: boolean;
+  eliminatedRound?: number;
   cumulativeScore: number;
   roundScore: number;
   finished: boolean;
@@ -213,6 +231,7 @@ export interface HudSnapshot {
   playerCumulativeScore: number;
   playerTeamId: number | null;
   diveCooldownRatio: number;
+  activeBuff: ActiveBuffHud | null;
   teamStandings: TeamStanding[];
   statusBanner: string | null;
   isSpectator: boolean;
@@ -310,9 +329,11 @@ export function buildPlaylist(config: MatchConfig): StageId[] {
     }
     playlist.push(pick);
   }
-  // Final round favors Crown Blitz or Hex-A-Drop
+  // Final round favors Crown Blitz or survival final
   const finalPool: StageId[] =
-    config.mode === 'team_cumulative' ? ['crown_blitz'] : ['crown_blitz', 'hex_drop', 'jump_sweeper'];
+    config.mode === 'team_cumulative' || config.mode === 'solo_cumulative'
+      ? ['crown_blitz']
+      : ['crown_blitz', 'hex_drop', 'jump_sweeper'];
   playlist.push(finalPool[Math.floor(Math.random() * finalPool.length)]);
   return playlist;
 }

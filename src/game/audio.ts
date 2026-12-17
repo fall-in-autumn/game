@@ -520,6 +520,59 @@ class SoundEngine {
     });
   }
 
+  public playPowerUp(kind: 'speed' | 'jump' | 'shield' | 'star'): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const seq =
+      kind === 'speed'
+        ? [523.25, 659.25, 783.99, 1046.5]
+        : kind === 'jump'
+        ? [440, 587.33, 880, 1174.66]
+        : kind === 'shield'
+        ? [392, 523.25, 659.25, 783.99]
+        : [783.99, 1046.5, 1318.51];
+    seq.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = kind === 'shield' ? 'sine' : 'triangle';
+      const t = now + i * 0.045;
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.12, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.2);
+    });
+  }
+
+  public playShockwave(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(240, now);
+    osc.frequency.exponentialRampToValueAtTime(52, now + 0.32);
+    gain.gain.setValueAtTime(0.2, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.36);
+
+    const pop = ctx.createOscillator();
+    const popGain = ctx.createGain();
+    pop.type = 'triangle';
+    pop.frequency.setValueAtTime(620, now);
+    pop.frequency.exponentialRampToValueAtTime(160, now + 0.14);
+    popGain.gain.setValueAtTime(0.14, now);
+    popGain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+    pop.connect(popGain).connect(ctx.destination);
+    pop.start(now);
+    pop.stop(now + 0.16);
+  }
+
   public playClick(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;

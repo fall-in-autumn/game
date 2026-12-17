@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { createTrackSurfaceTexture } from './characters';
-import { GameMode, StageId } from './types';
+import { GameMode, PowerUpType, StageId } from './types';
 
 export interface PlatformCollider {
   id: string;
@@ -125,6 +125,18 @@ export interface CrownGoal {
   mesh: THREE.Object3D;
 }
 
+export interface PowerUpItem {
+  id: number;
+  type: PowerUpType;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  active: boolean;
+  respawnTimer: number;
+  mesh: THREE.Group;
+}
+
 export interface StageBuildResult {
   group: THREE.Group;
   stageId: StageId;
@@ -137,6 +149,7 @@ export interface StageBuildResult {
   hexTiles: HexTileData[];
   hexMesh: THREE.InstancedMesh | null;
   rings: CollectibleRing[];
+  powerUps: PowerUpItem[];
   crownGoal: CrownGoal | null;
   finishZ: number | null;
   checkpoints: { z: number; x: number; y: number }[];
@@ -370,6 +383,115 @@ function createCrownMesh(): THREE.Group {
   return g;
 }
 
+function createPowerUpMesh(type: PowerUpType): THREE.Group {
+  const g = new THREE.Group();
+
+  const palette: Record<PowerUpType, { main: number; emissive: number; halo: number }> = {
+    speed: { main: 0x22d3ee, emissive: 0x06b6d4, halo: 0xfef08a },
+    jump: { main: 0x34d399, emissive: 0x059669, halo: 0xa7f3d0 },
+    shield: { main: 0x38bdf8, emissive: 0x0284c7, halo: 0xbae6fd },
+    shockwave: { main: 0xf97316, emissive: 0xea580c, halo: 0xfef08a },
+    star: { main: 0xfbbf24, emissive: 0xd97706, halo: 0xfef9c3 },
+  };
+  const pal = palette[type];
+
+  const mainMat = new THREE.MeshStandardMaterial({
+    color: pal.main,
+    emissive: pal.emissive,
+    emissiveIntensity: 0.45,
+    roughness: 0.2,
+    metalness: 0.35,
+  });
+  const haloMat = new THREE.MeshStandardMaterial({
+    color: pal.halo,
+    emissive: pal.emissive,
+    emissiveIntensity: 0.55,
+    roughness: 0.2,
+    metalness: 0.5,
+  });
+
+  // Ground/floating glowing ring halo underneath every item
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(0.88, 0.08, 8, 24), haloMat);
+  halo.rotation.x = Math.PI / 2;
+  halo.position.y = -0.58;
+  g.add(halo);
+
+  if (type === 'speed') {
+    // Stylized double lightning crystal bolt
+    const topBolt = new THREE.Mesh(new THREE.ConeGeometry(0.38, 0.9, 5), mainMat);
+    topBolt.position.set(0.08, 0.28, 0);
+    topBolt.rotation.z = -0.25;
+    topBolt.castShadow = true;
+    const botBolt = new THREE.Mesh(new THREE.ConeGeometry(0.38, 0.9, 5), haloMat);
+    botBolt.position.set(-0.08, -0.26, 0);
+    botBolt.rotation.z = Math.PI - 0.25;
+    botBolt.castShadow = true;
+    g.add(topBolt, botBolt);
+  } else if (type === 'jump') {
+    // Winged upward spring crystal
+    const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.46, 0), mainMat);
+    core.scale.set(0.9, 1.25, 0.9);
+    core.castShadow = true;
+    const wingGeo = new THREE.BoxGeometry(0.55, 0.16, 0.26);
+    const wingL = new THREE.Mesh(wingGeo, haloMat);
+    wingL.position.set(-0.56, 0.12, 0);
+    wingL.rotation.z = 0.45;
+    const wingR = new THREE.Mesh(wingGeo, haloMat);
+    wingR.position.set(0.56, 0.12, 0);
+    wingR.rotation.z = -0.45;
+    g.add(core, wingL, wingR);
+  } else if (type === 'shield') {
+    // Protective glowing energy sphere + icosahedron core
+    const core = new THREE.Mesh(new THREE.IcosahedronGeometry(0.42, 0), mainMat);
+    core.castShadow = true;
+    const bubble = new THREE.Mesh(
+      new THREE.SphereGeometry(0.72, 16, 12),
+      new THREE.MeshStandardMaterial({
+        color: 0x7dd3fc,
+        emissive: 0x0284c7,
+        emissiveIntensity: 0.35,
+        transparent: true,
+        opacity: 0.35,
+        roughness: 0.1,
+        metalness: 0.2,
+      })
+    );
+    g.add(core, bubble);
+  } else if (type === 'shockwave') {
+    // Spiked coral-orange pulse bomb
+    const orb = new THREE.Mesh(new THREE.SphereGeometry(0.48, 14, 12), mainMat);
+    orb.castShadow = true;
+    g.add(orb);
+    const spikeGeo = new THREE.ConeGeometry(0.16, 0.4, 6);
+    const dirs: [number, number, number, number, number, number][] = [
+      [0, 0.62, 0, 0, 0, 0],
+      [0, -0.62, 0, Math.PI, 0, 0],
+      [0.62, 0, 0, 0, 0, -Math.PI / 2],
+      [-0.62, 0, 0, 0, 0, Math.PI / 2],
+      [0, 0, 0.62, Math.PI / 2, 0, 0],
+      [0, 0, -0.62, -Math.PI / 2, 0, 0],
+    ];
+    for (const [sx, sy, sz, rx, ry, rz] of dirs) {
+      const sp = new THREE.Mesh(spikeGeo, haloMat);
+      sp.position.set(sx, sy, sz);
+      sp.rotation.set(rx, ry, rz);
+      g.add(sp);
+    }
+  } else {
+    // Golden Bonus Star (crossed octahedrons)
+    const starA = new THREE.Mesh(new THREE.OctahedronGeometry(0.58, 0), mainMat);
+    starA.scale.set(1, 1.15, 0.42);
+    starA.castShadow = true;
+    const starB = new THREE.Mesh(new THREE.OctahedronGeometry(0.58, 0), haloMat);
+    starB.scale.set(1, 1.15, 0.42);
+    starB.rotation.z = Math.PI / 4;
+    starB.castShadow = true;
+    g.add(starA, starB);
+  }
+
+  return g;
+}
+
 export function buildStage(
   stageId: StageId,
   mode: GameMode,
@@ -385,10 +507,28 @@ export function buildStage(
   const hexTiles: HexTileData[] = [];
   let hexMesh: THREE.InstancedMesh | null = null;
   const rings: CollectibleRing[] = [];
+  const powerUps: PowerUpItem[] = [];
   let crownGoal: CrownGoal | null = null;
   let finishZ: number | null = null;
   const checkpoints: { z: number; x: number; y: number }[] = [];
   const spawnPoints: THREE.Vector3[] = [];
+
+  const addPowerUp = (type: PowerUpType, x: number, y: number, z: number) => {
+    const mesh = createPowerUpMesh(type);
+    mesh.position.set(x, y, z);
+    group.add(mesh);
+    powerUps.push({
+      id: powerUps.length + 1,
+      type,
+      x,
+      y,
+      z,
+      radius: 1.45,
+      active: true,
+      respawnTimer: 0,
+      mesh,
+    });
+  };
   let killY = -12;
   let introCamStart = new THREE.Vector3(0, 26, -120);
   let introCamEnd = new THREE.Vector3(0, 14, 22);
@@ -648,6 +788,17 @@ export function buildStage(
     const finishArch = createArchway(21, 9.5, 0xf59e0b, true, maxAnisotropy);
     finishArch.position.set(0, 2.8, -141.5);
     group.add(finishArch);
+
+    // Strategic Power-Up Items along Obstacle Sprint
+    addPowerUp('speed', -6.8, 1.35, -14);
+    addPowerUp('star', 6.8, 1.35, -22);
+    addPowerUp('shield', 0, 1.35, -29);
+    addPowerUp('jump', 0, 1.35, -45);
+    addPowerUp('shield', -5.2, 1.35, -58);
+    addPowerUp('shockwave', 5.2, 1.35, -65);
+    addPowerUp('speed', 0, 1.35, -95);
+    addPowerUp('star', -4.8, 1.35, -104);
+    addPowerUp('shockwave', 0, 2.9, -125);
   } else if (stageId === 'whirly_seesaw') {
     finishZ = -138;
     killY = -12;
@@ -803,6 +954,17 @@ export function buildStage(
     const finishArch = createArchway(21, 9.5, 0xf59e0b, true, maxAnisotropy);
     finishArch.position.set(0, 1.2, -137.5);
     group.add(finishArch);
+
+    // Strategic Power-Up Items along Whirly Seesaw
+    addPowerUp('jump', -5.2, 1.5, -16);
+    addPowerUp('shield', 5.2, 1.5, -25);
+    addPowerUp('star', -4.8, 1.5, -34);
+    addPowerUp('speed', 0, 1.35, -51);
+    addPowerUp('shockwave', -4.2, 1.35, -63);
+    addPowerUp('shield', 4.2, 1.35, -75);
+    addPowerUp('jump', 0, 1.35, -87);
+    addPowerUp('speed', 0, 1.35, -98);
+    addPowerUp('star', 0, 2.6, -122);
   } else if (stageId === 'hex_drop') {
     finishZ = null;
     killY = -8.5;
@@ -898,6 +1060,17 @@ export function buildStage(
     slimeDisc.rotation.x = -Math.PI / 2;
     slimeDisc.position.y = -10.5;
     group.add(slimeDisc);
+
+    // Strategic Power-Up Items across all 3 Hex-A-Drop layers
+    addPowerUp('speed', 5.4, 15.35, 0);
+    addPowerUp('jump', -5.4, 15.35, 3.6);
+    addPowerUp('shockwave', 0, 15.35, -5.8);
+    addPowerUp('jump', 0, 8.35, 5.4);
+    addPowerUp('shield', 5.4, 8.35, -3.6);
+    addPowerUp('star', -5.4, 8.35, -3.6);
+    addPowerUp('jump', 4.6, 1.35, 4.6);
+    addPowerUp('shockwave', -4.6, 1.35, -4.6);
+    addPowerUp('star', 0, 1.35, 0);
   } else if (stageId === 'jump_sweeper') {
     finishZ = null;
     killY = -9.5;
@@ -1049,6 +1222,14 @@ export function buildStage(
     slimeDisc.rotation.x = -Math.PI / 2;
     slimeDisc.position.y = -11;
     group.add(slimeDisc);
+
+    // Strategic Power-Up Items around the Jump Sweeper ring
+    addPowerUp('jump', 9.2, 1.4, 0);
+    addPowerUp('shield', -9.2, 1.4, 0);
+    addPowerUp('shockwave', 0, 1.4, 9.2);
+    addPowerUp('speed', 0, 1.4, -9.2);
+    addPowerUp('star', 6.4, 1.4, 6.4);
+    addPowerUp('star', -6.4, 1.4, -6.4);
   } else {
     // crown_blitz (Final & Team Cumulative Score Stadium!)
     finishZ = null;
@@ -1199,6 +1380,16 @@ export function buildStage(
       spawnPoints.push(new THREE.Vector3(Math.cos(a) * rad, 0.15, Math.sin(a) * rad));
     }
     checkpoints.push({ z: 16, x: 0, y: 0.2 });
+
+    // Strategic Power-Up Items across Crown Blitz lower stadium & upper crown deck
+    addPowerUp('speed', -11, 1.4, -11);
+    addPowerUp('jump', 11, 1.4, -11);
+    addPowerUp('shield', -11, 1.4, 11);
+    addPowerUp('shockwave', 11, 1.4, 11);
+    addPowerUp('shockwave', 0, 6.0, -4.2);
+    addPowerUp('shield', 0, 6.0, 4.2);
+    addPowerUp('jump', -4.2, 6.0, 0);
+    addPowerUp('speed', 4.2, 6.0, 0);
   }
 
   const dispose = () => {
@@ -1226,6 +1417,7 @@ export function buildStage(
     hexTiles,
     hexMesh,
     rings,
+    powerUps,
     crownGoal,
     finishZ,
     checkpoints,

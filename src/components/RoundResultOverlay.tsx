@@ -32,13 +32,20 @@ export const RoundResultOverlay: React.FC<RoundResultOverlayProps> = ({
 
   const topRunners = [...summary.participants]
     .sort((a, b) => {
-      if (isPodium) {
+      if (summary.mode === 'solo_knockout') {
+        if (a.roundRank !== b.roundRank) return a.roundRank - b.roundRank;
         if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
         return b.cumulativeScore - a.cumulativeScore;
       }
+      if (summary.mode === 'solo_cumulative' || isPodium) {
+        if (b.cumulativeScore !== a.cumulativeScore) return b.cumulativeScore - a.cumulativeScore;
+        return a.roundRank - b.roundRank;
+      }
       return a.roundRank - b.roundRank;
     })
-    .slice(0, 10);
+    .slice(0, 20);
+
+  const isSoloCumulative = summary.mode === 'solo_cumulative';
 
   const headline = isSpectator
     ? isPodium
@@ -50,6 +57,8 @@ export const RoundResultOverlay: React.FC<RoundResultOverlayProps> = ({
       : `매치 종료 · 우승: ${summary.winnerName}`
     : summary.playerWonCrown
     ? '최종 라운드 우승!'
+    : isSoloCumulative
+    ? `라운드 완료! 현재 누적 ${summary.playerRank}위`
     : summary.playerEliminated
     ? '탈락했습니다'
     : '라운드 통과!';
@@ -57,7 +66,9 @@ export const RoundResultOverlay: React.FC<RoundResultOverlayProps> = ({
   const subline = isPodium
     ? summary.mode === 'team_cumulative'
       ? `총 ${summary.totalRounds}라운드 팀 누적 점수전 결과`
-      : `총 ${summary.totalRounds}라운드 개인 토너먼트 결과`
+      : isSoloCumulative
+      ? `총 ${summary.totalRounds}라운드 개인 누적 점수전 결과`
+      : `총 ${summary.totalRounds}라운드 개인 탈락전 결과`
     : isSpectator
     ? `라운드 ${summary.roundIndex + 1} / ${summary.totalRounds} · ${stageMeta.name} · 교사 관전 중계`
     : `라운드 ${summary.roundIndex + 1} / ${summary.totalRounds} · ${stageMeta.name} · 내 순위 ${summary.playerRank}위`;
@@ -170,38 +181,89 @@ export const RoundResultOverlay: React.FC<RoundResultOverlayProps> = ({
               })}
             </div>
           ) : (
-            <div className="divide-y divide-white/5 text-sm">
-              {topRunners.map((p, idx) => (
-                <div
-                  key={p.id}
-                  className={`flex items-center justify-between py-2 ${
-                    p.isPlayer ? 'font-bold text-amber-300' : 'text-slate-200'
-                  }`}
-                >
-                  <div className="flex items-center gap-3">
-                    <span className="w-6 font-mono-num text-xs text-slate-400">{idx + 1}</span>
-                    <span
-                      className="h-3 w-3 rounded-sm border border-white/25"
-                      style={{ backgroundColor: p.appearance.bodyColor }}
-                    />
-                    <span>
-                      {p.name}
-                      {p.isPlayer ? ' (나)' : ''}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-4 font-mono-num text-xs">
-                    {p.finishTimeMs && (
-                      <span className="text-slate-400">{(p.finishTimeMs / 1000).toFixed(2)}초</span>
-                    )}
-                    <span className={p.eliminated ? 'text-rose-400' : 'text-emerald-400'}>
-                      {p.eliminated ? '탈락' : '통과'}
-                    </span>
-                    <span className="w-16 text-right font-bold text-white">
-                      {p.cumulativeScore}점
-                    </span>
-                  </div>
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-slate-400">
+                <span>순위 · 참가자</span>
+                <div className="flex items-center gap-4">
+                  <span>상태</span>
+                  <span className="w-12 text-right">라운드</span>
+                  <span className="w-16 text-right">누적 점수</span>
                 </div>
-              ))}
+              </div>
+              <div className="divide-y divide-white/5 text-sm">
+                {topRunners.map((p, idx) => {
+                  const isChampionRow = isPodium && idx === 0 && !p.eliminated;
+                  const wasEliminatedEarlier = p.eliminated && p.roundScore === 0 && !isPodium;
+                  return (
+                    <div
+                      key={p.id}
+                      className={`flex items-center justify-between py-2 ${
+                        p.isPlayer
+                          ? 'font-bold text-amber-300'
+                          : wasEliminatedEarlier
+                          ? 'text-slate-400 opacity-65'
+                          : 'text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <span className="w-6 font-mono-num text-xs font-bold text-slate-400">
+                          {p.roundRank || idx + 1}위
+                        </span>
+                        <span
+                          className="h-3 w-3 rounded-sm border border-white/25"
+                          style={{ backgroundColor: p.appearance.bodyColor }}
+                        />
+                        <span>
+                          {p.name}
+                          {p.isPlayer ? ' (나)' : ''}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-4 font-mono-num text-xs">
+                        {p.finishTimeMs && (
+                          <span className="hidden text-slate-400 sm:inline">
+                            {(p.finishTimeMs / 1000).toFixed(2)}초
+                          </span>
+                        )}
+                        <span
+                          className={
+                            isChampionRow
+                              ? 'font-extrabold text-amber-400'
+                              : isSoloCumulative
+                              ? idx === 0
+                                ? 'font-bold text-amber-300'
+                                : 'text-sky-300'
+                              : p.eliminated
+                              ? wasEliminatedEarlier
+                                ? 'text-slate-500'
+                                : 'text-rose-400'
+                              : 'text-emerald-400'
+                          }
+                        >
+                          {isChampionRow
+                            ? '우승'
+                            : isSoloCumulative
+                            ? idx === 0
+                              ? '선두'
+                              : '진행 중'
+                            : p.eliminated
+                            ? '탈락'
+                            : '통과'}
+                        </span>
+                        <span
+                          className={`w-12 text-right ${
+                            p.roundScore > 0 ? 'text-sky-300' : 'text-slate-500'
+                          }`}
+                        >
+                          +{p.roundScore}
+                        </span>
+                        <span className="w-16 text-right font-bold text-white">
+                          {p.cumulativeScore.toLocaleString()}점
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>
