@@ -177,7 +177,7 @@
         },
         "mode": {
           "type": "string",
-          "enum": ["solo_knockout", "solo_cumulative", "team_cumulative"]
+          "enum": ["solo_knockout", "solo_cumulative", "team_cumulative", "quiz_relay"]
         },
         "roundCount": {
           "type": "integer"
@@ -234,7 +234,7 @@
         },
         "mode": {
           "type": "string",
-          "enum": ["solo_knockout", "solo_cumulative", "team_cumulative"]
+          "enum": ["solo_knockout", "solo_cumulative", "team_cumulative", "quiz_relay"]
         },
         "roundCount": {
           "type": "integer"
@@ -254,6 +254,10 @@
         },
         "playlist": {
           "type": "array"
+        },
+        "quizQuestions": {
+          "type": "array",
+          "description": "Optional custom 10-question quiz bank configured by the teacher for Quiz Relay mode."
         },
         "teacherMode": {
           "type": "string",
@@ -458,11 +462,11 @@
         "totalRounds": { "type": "integer" },
         "stageId": {
           "type": "string",
-          "enum": ["obstacle_sprint", "whirly_seesaw", "hex_drop", "jump_sweeper", "crown_blitz"]
+          "enum": ["obstacle_sprint", "whirly_seesaw", "hex_drop", "jump_sweeper", "crown_blitz", "quiz_relay"]
         },
         "mode": {
           "type": "string",
-          "enum": ["solo_knockout", "solo_cumulative", "team_cumulative"]
+          "enum": ["solo_knockout", "solo_cumulative", "team_cumulative", "quiz_relay"]
         },
         "isFinalRound": { "type": "boolean" },
         "winnerName": { "type": "string", "minLength": 1, "maxLength": 32 },

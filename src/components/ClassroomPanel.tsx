@@ -1028,20 +1028,29 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
                       교사가 게임 시작을 누를 때까지 대기 중입니다
                     </div>
                     <div className="mt-0.5 text-xs text-slate-300">
-                      {room.settings.mode === 'team_cumulative'
-                        ? `팀 누적 점수전 (${room.settings.teamCount}팀)`
-                        : room.settings.mode === 'solo_cumulative'
-                        ? '개인 누적 점수전'
-                        : '개인 탈락전'}{' '}
-                      · {room.settings.roundCount === 1 ? '단판' : `${room.settings.roundCount}라운드`}{' '}
-                      ·{' '}
-                      {room.settings.stagePickMode === 'manual'
-                        ? `선택 스테이지: ${room.settings.selectedStages
-                            .slice(0, room.settings.roundCount)
-                            .map((id) => STAGE_MAP[id]?.name)
-                            .join(', ')}`
-                        : '랜덤 스테이지'}{' '}
-                      · 교사 {room.settings.teacherMode === 'spectator' ? '관전 모드' : '참여 모드'}
+                      {room.settings.mode === 'quiz_relay' ? (
+                        <>
+                          퀴즈 릴레이 (10문제 · 객관식/단답형) · 구간별 대기 공간 동시 출발 · 교사{' '}
+                          {room.settings.teacherMode === 'spectator' ? '관전 모드' : '참여 모드'}
+                        </>
+                      ) : (
+                        <>
+                          {room.settings.mode === 'team_cumulative'
+                            ? `팀 누적 점수전 (${room.settings.teamCount}팀)`
+                            : room.settings.mode === 'solo_cumulative'
+                            ? '개인 누적 점수전'
+                            : '개인 탈락전'}{' '}
+                          · {room.settings.roundCount === 1 ? '단판' : `${room.settings.roundCount}라운드`}{' '}
+                          ·{' '}
+                          {room.settings.stagePickMode === 'manual'
+                            ? `선택 스테이지: ${room.settings.selectedStages
+                                .slice(0, room.settings.roundCount)
+                                .map((id) => STAGE_MAP[id]?.name)
+                                .join(', ')}`
+                            : '랜덤 스테이지'}{' '}
+                          · 교사 {room.settings.teacherMode === 'spectator' ? '관전 모드' : '참여 모드'}
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>

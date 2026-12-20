@@ -21,6 +21,12 @@ import {
   StageBuildResult,
 } from './stages';
 import {
+  checkQuizAnswer,
+  cloneDefaultQuizQuestions,
+  QuizQuestion,
+  sanitizeQuizQuestions,
+} from './quizData';
+import {
   ActiveBuffHud,
   BOT_NAMES,
   buildPlaylist,
@@ -32,8 +38,10 @@ import {
   MatchConfig,
   ParticipantState,
   PatternType,
+  QuizHudState,
   RoundSummary,
   STAGE_MAP,
+  StageCategory,
   StageId,
   TEAMS,
   TeamStanding,
@@ -70,6 +78,10 @@ interface RunnerEntity {
   aiTargetX: number;
   aiTargetZ: number;
   aiJumpCooldown: number;
+  // Quiz Relay progress
+  quizSolvedCount: number;
+  quizAiThinkTimer: number;
+  quizAiThinking: boolean;
 }
 
 interface ConfettiPiece {
@@ -206,6 +218,18 @@ export class TumbleGameEngine {
   private statusBanner: string | null = null;
   private statusBannerTimer = 0;
   private roundBestRaceMs: number | null = null;
+
+  // Quiz Relay 10-stage state
+  private quizQuestions: QuizQuestion[] = cloneDefaultQuizQuestions();
+  private quizSectionIdx = 0;
+  private quizSubPhase: 'align_countdown' | 'running' = 'running';
+  private quizAlignTimer = 0;
+  private quizLastAlignBeep = 4;
+  private quizSectionTimeLeft = 32;
+  private quizSectionPassCount = 0;
+  private quizAllPassedGraceTimer = 0;
+  private quizWrongAttempts = 0;
+  private quizPromptActive = false;
 
   // Camera state
   private camYaw = 0;
@@ -661,6 +685,9 @@ export class TumbleGameEngine {
           aiTargetX: (idx % 2 === 0 ? -1 : 1) * 8,
           aiTargetZ: -4 + (idx % 3) * 4,
           aiJumpCooldown: 0.8,
+          quizSolvedCount: 0,
+          quizAiThinkTimer: 0,
+          quizAiThinking: false,
         });
       }
     });
@@ -1110,6 +1137,24 @@ export class TumbleGameEngine {
     this.statusBannerTimer = 2.6;
     this.camYaw = 0;
 
+    // Reset Quiz Relay 10-stage state
+    this.quizQuestions = sanitizeQuizQuestions(this.config.quizQuestions);
+    this.quizSectionIdx = 0;
+    this.quizSubPhase = 'running';
+    this.quizAlignTimer = 0;
+    this.quizLastAlignBeep = 4;
+    this.quizSectionTimeLeft = 32;
+    this.quizSectionPassCount = 0;
+    this.quizAllPassedGraceTimer = 0;
+    this.quizWrongAttempts = 0;
+    this.quizPromptActive = false;
+    if (this.activeStage.quizGates.length > 0) {
+      this.activeStage.quizGates.forEach((g) => {
+        g.startBarrierMesh.visible = true;
+        g.quizBarrierMesh.visible = true;
+      });
+    }
+
     // Spawn 3D runners with floating nicknames
     activeParticipants.forEach((p, idx) => {
       const spawn = this.activeStage!.spawnPoints[idx % this.activeStage!.spawnPoints.length];
@@ -1121,9 +1166,9 @@ export class TumbleGameEngine {
         displayName: p.name,
       });
       rig.root.position.copy(spawn);
-      // Face -Z on race courses, face center on circular arenas
+      // Face -Z on race & quiz relay courses, face center on circular arenas
       const initYaw =
-        stageMeta.category === 'race'
+        stageMeta.category === 'race' || stageMeta.category === 'quiz_relay'
           ? Math.PI
           : Math.atan2(-spawn.x, -spawn.z);
       rig.root.rotation.y = initYaw;
@@ -1152,6 +1197,9 @@ export class TumbleGameEngine {
         aiTargetX: spawn.x,
         aiTargetZ: spawn.z - 20,
         aiJumpCooldown: 0,
+        quizSolvedCount: 0,
+        quizAiThinkTimer: 0,
+        quizAiThinking: false,
       });
     });
 
@@ -1163,6 +1211,226 @@ export class TumbleGameEngine {
     this.camera.lookAt(this.activeStage.introCamLookAt);
     this.callbacks.onPhaseChange('intro');
     this.emitHud();
+  }
+
+  public submitQuizAnswer(payload: {
+    optionIndex?: number;
+    textAnswer?: string;
+  }): { correct: boolean; message: string; pointsAwarded?: number } {
+    if (
+      this.phase !== 'playing' ||
+      !this.activeStage ||
+      this.activeStage.stageId !== 'quiz_relay' ||
+      this.quizSubPhase !== 'running'
+    ) {
+      return { correct: false, message: '현재 퀴즈를 풀 수 없는 상태입니다.' };
+    }
+    const player = this.runners.find((r) => r.state.isPlayer);
+    if (!player || player.state.eliminated || player.state.finished) {
+      return { correct: false, message: '플레이어 상태를 확인할 수 없습니다.' };
+    }
+    const secIdx = this.quizSectionIdx;
+    if (player.quizSolvedCount > secIdx) {
+      return { correct: true, message: '이미 통과한 관문입니다!' };
+    }
+    const question = this.quizQuestions[secIdx];
+    const gate = this.activeStage.quizGates[secIdx];
+    if (!question || !gate) {
+      return { correct: false, message: '퀴즈 정보를 찾을 수 없습니다.' };
+    }
+
+    const isCorrect = checkQuizAnswer(question, payload);
+    if (!isCorrect) {
+      this.quizWrongAttempts += 1;
+      soundEngine.playQuizWrong();
+      // Gently bounce back from locked barrier so player feels it is firmly locked
+      player.vel.z = 5.5;
+      player.vel.y = Math.max(player.vel.y, 2.8);
+      this.emitHud();
+      return {
+        correct: false,
+        message: '오답입니다! 정답을 맞혀야 관문을 통과할 수 있어요.',
+      };
+    }
+
+    // Correct answer! Open this gate for the player and award speed-order points
+    player.quizSolvedCount = secIdx + 1;
+    this.quizSectionPassCount += 1;
+    const orderBonus = Math.max(10, 60 - (this.quizSectionPassCount - 1) * 5);
+    const wrongPenalty = Math.min(40, this.quizWrongAttempts * 8);
+    const points = Math.max(60, 100 + orderBonus - wrongPenalty);
+    player.state.roundScore += points;
+
+    gate.quizBarrierMesh.visible = false;
+    this.quizPromptActive = false;
+    soundEngine.playQuizCorrect();
+    soundEngine.playGateOpen();
+
+    this.statusBanner =
+      secIdx < this.activeStage.quizGates.length - 1
+        ? `🎉 ${secIdx + 1}번 정답! (+${points}점) 다음 대기 공간으로 이동하세요!`
+        : `🎉 마지막 10번 정답! (+${points}점) 결승선으로 전력 질주하세요!`;
+    this.statusBannerTimer = 2.8;
+    this.flushLocalMotion();
+    this.emitHud();
+
+    return {
+      correct: true,
+      message: `정답입니다! +${points}점`,
+      pointsAwarded: points,
+    };
+  }
+
+  public advanceQuizSectionEarly(): void {
+    if (
+      this.phase !== 'playing' ||
+      !this.activeStage ||
+      this.activeStage.stageId !== 'quiz_relay' ||
+      this.quizSubPhase !== 'running'
+    ) {
+      return;
+    }
+    if (this.quizSectionIdx >= this.activeStage.quizGates.length - 1) return;
+    this.beginQuizSection(this.quizSectionIdx + 1);
+  }
+
+  private beginQuizSection(nextIdx: number): void {
+    const stage = this.activeStage;
+    if (!stage || stage.stageId !== 'quiz_relay') return;
+    const gate = stage.quizGates[nextIdx];
+    if (!gate) return;
+
+    this.quizSectionIdx = nextIdx;
+    this.quizSubPhase = 'align_countdown';
+    this.quizAlignTimer = 3.0;
+    this.quizLastAlignBeep = 4;
+    this.quizSectionTimeLeft = 32.0;
+    this.quizSectionPassCount = 0;
+    this.quizAllPassedGraceTimer = 0;
+    this.quizWrongAttempts = 0;
+    this.quizPromptActive = false;
+    this.keys.clear();
+
+    // Update barrier visibility across all 10 gates
+    stage.quizGates.forEach((g, idx) => {
+      if (idx < nextIdx) {
+        g.startBarrierMesh.visible = false;
+        g.quizBarrierMesh.visible = false;
+      } else if (idx === nextIdx) {
+        g.startBarrierMesh.visible = true;
+        g.quizBarrierMesh.visible = true;
+      } else {
+        g.startBarrierMesh.visible = true;
+        g.quizBarrierMesh.visible = true;
+      }
+    });
+
+    // Align EVERY active runner cleanly on the EXACT SAME STARTING LINE behind startGateZ!
+    const activeRunners = this.runners.filter((r) => !r.state.eliminated);
+    activeRunners.forEach((r, idx) => {
+      const col = idx % 10;
+      const row = Math.floor(idx / 10);
+      const lineX = (col - 4.5) * 1.85;
+      const lineZ = gate.waitCenterZ + 0.8 + row * 1.5;
+      r.pos.set(lineX, 0.15, lineZ);
+      r.vel.set(0, 0, 0);
+      r.yaw = Math.PI;
+      r.grounded = true;
+      r.tumbleTimer = 0;
+      r.diveTimer = 0;
+      r.checkpointIdx = nextIdx;
+      r.quizSolvedCount = Math.max(r.quizSolvedCount, nextIdx);
+      r.quizAiThinkTimer = 0;
+      r.quizAiThinking = false;
+      r.rig.root.position.copy(r.pos);
+      r.rig.root.rotation.y = r.yaw;
+      if (r.state.isRemote && r.remoteTargetPos) {
+        r.remoteTargetPos.set(lineX, 0.15, lineZ);
+      }
+    });
+
+    this.camYaw = 0;
+    this.statusBanner = `STAGE ${nextIdx + 1} / 10 · 모두 같은 출발선에서 준비!`;
+    this.statusBannerTimer = 2.4;
+    this.flushLocalMotion();
+    this.emitHud();
+  }
+
+  private updateQuizRelayState(dt: number): void {
+    const stage = this.activeStage;
+    if (!stage || stage.stageId !== 'quiz_relay') return;
+    const secIdx = this.quizSectionIdx;
+    const gate = stage.quizGates[secIdx];
+    if (!gate) return;
+
+    // Subtle glowing pulse on visible barriers
+    const pulse = 0.45 + Math.sin(this.elapsed * 5.2) * 0.14;
+    (gate.startBarrierMesh.material as THREE.MeshStandardMaterial).opacity = pulse;
+    (gate.quizBarrierMesh.material as THREE.MeshStandardMaterial).opacity = pulse + 0.1;
+
+    if (this.quizSubPhase === 'align_countdown') {
+      this.quizAlignTimer -= dt;
+      const sec = Math.ceil(this.quizAlignTimer);
+      if (sec < this.quizLastAlignBeep && sec >= 1) {
+        this.quizLastAlignBeep = sec;
+        soundEngine.playCountdown(false);
+      }
+      if (this.quizAlignTimer <= 0) {
+        this.quizSubPhase = 'running';
+        gate.startBarrierMesh.visible = false;
+        soundEngine.playCountdown(true);
+        soundEngine.playGateOpen();
+        this.statusBanner = `STAGE ${secIdx + 1} 출발! 퀴즈 관문을 향해 달려가세요!`;
+        this.statusBannerTimer = 2.0;
+        this.emitHud();
+      }
+      return;
+    }
+
+    // Running sub-phase: count down section timer and track how many runners solved Q(secIdx+1)
+    const isLastSection = secIdx >= stage.quizGates.length - 1;
+    this.quizSectionTimeLeft = Math.max(0, this.quizSectionTimeLeft - dt);
+
+    const activeRunners = this.runners.filter((r) => !r.state.eliminated);
+    let solvedCount = 0;
+    for (const r of activeRunners) {
+      if (r.state.isRemote && r.pos.z < gate.quizGateZ - 0.6) {
+        r.quizSolvedCount = Math.max(r.quizSolvedCount, secIdx + 1);
+      }
+      if (r.quizSolvedCount > secIdx) {
+        solvedCount += 1;
+      }
+    }
+
+    // Check if local player is standing at the locked Quiz Gate to open Quiz Modal
+    const player = this.runners.find((r) => r.state.isPlayer);
+    if (player && !player.state.eliminated && !player.state.finished) {
+      const atLockedGate =
+        player.quizSolvedCount <= secIdx && player.pos.z <= gate.quizGateZ + 4.4;
+      if (atLockedGate && !this.quizPromptActive) {
+        this.quizPromptActive = true;
+        this.keys.clear();
+        this.emitHud();
+      } else if (!atLockedGate && this.quizPromptActive) {
+        this.quizPromptActive = false;
+        this.emitHud();
+      }
+    } else {
+      this.quizPromptActive = false;
+    }
+
+    // Advance to next section (and re-align everyone on the same starting line) when everyone passes or timer expires
+    if (!isLastSection) {
+      const allSolved = activeRunners.length > 0 && solvedCount >= activeRunners.length;
+      if (allSolved) {
+        this.quizAllPassedGraceTimer += dt;
+        if (this.quizAllPassedGraceTimer >= 2.2) {
+          this.beginQuizSection(secIdx + 1);
+        }
+      } else if (this.quizSectionTimeLeft <= 0) {
+        this.beginQuizSection(secIdx + 1);
+      }
+    }
   }
 
   public enterPodium(): void {
@@ -1763,8 +2031,15 @@ export class TumbleGameEngine {
     if (this.phaseTimer <= 0) {
       soundEngine.playCountdown(true);
       this.phase = 'playing';
-      this.statusBanner = '출발!';
-      this.statusBannerTimer = 1.2;
+      if (this.activeStage?.stageId === 'quiz_relay' && this.activeStage.quizGates[0]) {
+        this.activeStage.quizGates[0].startBarrierMesh.visible = false;
+        soundEngine.playGateOpen();
+        this.statusBanner = 'STAGE 1 출발! 1번 퀴즈 관문을 향해 달려가세요!';
+        this.statusBannerTimer = 2.2;
+      } else {
+        this.statusBanner = '출발!';
+        this.statusBannerTimer = 1.2;
+      }
       this.callbacks.onPhaseChange('playing');
       this.emitHud();
     }
@@ -1951,6 +2226,9 @@ export class TumbleGameEngine {
     if (this.keys.has('KeyE')) this.camYaw -= 2.2 * dt;
 
     this.updateStageObstacles(dt, true);
+    if (stage.stageId === 'quiz_relay') {
+      this.updateQuizRelayState(dt);
+    }
 
     // Animate expanding 3D shockwave rings
     for (let i = this.shockwaves.length - 1; i >= 0; i--) {
@@ -2117,8 +2395,46 @@ export class TumbleGameEngine {
       // Resolve collectible rings & crown goal
       this.resolveGoalsAndPickups(runner, stage, stageMeta.category);
 
+      // Quiz Relay physical barrier enforcement (Start Gate, Locked Quiz Gate, Next Waiting Space)
+      if (stage.stageId === 'quiz_relay') {
+        const curGate = stage.quizGates[this.quizSectionIdx];
+        const nextGate = stage.quizGates[this.quizSectionIdx + 1];
+        if (curGate) {
+          if (this.quizSubPhase === 'align_countdown') {
+            // Hold all runners cleanly behind the exact same starting line during countdown
+            const minZ = curGate.startGateZ + 0.7;
+            if (runner.pos.z < minZ) {
+              runner.pos.z = minZ;
+              runner.vel.z = Math.max(0, runner.vel.z);
+            }
+          } else {
+            if (runner.quizSolvedCount <= this.quizSectionIdx) {
+              // CANNOT PASS Quiz Gate until answering correctly!
+              const lockZ = curGate.quizGateZ + 0.85;
+              if (runner.pos.z < lockZ) {
+                runner.pos.z = lockZ;
+                runner.vel.z = Math.max(0, runner.vel.z);
+              }
+            } else if (nextGate) {
+              // Solved this question! Hold runner inside the Next Waiting Space behind nextGate.startGateZ
+              const nextHoldZ = nextGate.startGateZ + 0.7;
+              if (runner.pos.z < nextHoldZ) {
+                runner.pos.z = nextHoldZ;
+                runner.vel.z = Math.max(0, runner.vel.z);
+              }
+            }
+          }
+          // Keep runner from wandering back past previous waiting space
+          const backLimitZ = curGate.waitCenterZ + 4.7;
+          if (runner.pos.z > backLimitZ) {
+            runner.pos.z = backLimitZ;
+            runner.vel.z = Math.min(0, runner.vel.z);
+          }
+        }
+      }
+
       // Race checkpoint updates
-      if (stage.checkpoints.length > 0) {
+      if (stage.checkpoints.length > 0 && stage.stageId !== 'quiz_relay') {
         for (let ci = runner.checkpointIdx + 1; ci < stage.checkpoints.length; ci++) {
           if (runner.pos.z <= stage.checkpoints[ci].z + 2) {
             runner.checkpointIdx = ci;
@@ -2554,19 +2870,35 @@ export class TumbleGameEngine {
   private resolveGoalsAndPickups(
     runner: RunnerEntity,
     stage: StageBuildResult,
-    category: 'race' | 'survival' | 'points_final'
+    category: StageCategory
   ): void {
-    // Race Finish Line
-    if (category === 'race' && stage.finishZ !== null && runner.pos.z <= stage.finishZ) {
+    // Race & Quiz Relay Finish Line
+    if (
+      (category === 'race' || category === 'quiz_relay') &&
+      stage.finishZ !== null &&
+      runner.pos.z <= stage.finishZ
+    ) {
+      if (category === 'quiz_relay' && runner.quizSolvedCount < stage.quizGates.length) {
+        // Safety guard: cannot finish without solving Question 10
+        return;
+      }
       runner.state.finished = true;
       runner.state.finishTimeMs = Math.round(this.roundElapsed * 1000);
       this.qualifiedCount += 1;
       runner.state.roundRank = this.qualifiedCount;
 
+      if (category === 'quiz_relay') {
+        const finishBonus = Math.max(20, 120 - (this.qualifiedCount - 1) * 10);
+        runner.state.roundScore += finishBonus;
+      }
+
       if (runner.state.isPlayer) {
         this.roundBestRaceMs = runner.state.finishTimeMs;
         soundEngine.playQualify();
-        this.statusBanner = `통과! ${this.qualifiedCount}위로 결승선 도착!`;
+        this.statusBanner =
+          category === 'quiz_relay'
+            ? `🏆 10문제 완주! ${this.qualifiedCount}위로 결승선 도착!`
+            : `통과! ${this.qualifiedCount}위로 결승선 도착!`;
         this.statusBannerTimer = 3.0;
         this.flushLocalMotion();
       }
@@ -2674,11 +3006,106 @@ export class TumbleGameEngine {
   private computeBotSteering(
     bot: RunnerEntity,
     stage: StageBuildResult,
-    category: 'race' | 'survival' | 'points_final',
+    category: StageCategory,
     dt: number,
     outDir: THREE.Vector3
   ): void {
     bot.aiDecisionTimer -= dt;
+
+    if (category === 'quiz_relay') {
+      const secIdx = this.quizSectionIdx;
+      const gate = stage.quizGates[secIdx];
+      const nextGate = stage.quizGates[secIdx + 1];
+      if (!gate) return;
+
+      // Stand still on the starting line during countdown
+      if (this.quizSubPhase === 'align_countdown') {
+        outDir.set(0, 0, 0);
+        return;
+      }
+
+      // If bot already solved current quiz gate, run into the Next Waiting Space (or Finish Plaza after Q10)
+      if (bot.quizSolvedCount > secIdx) {
+        if (nextGate) {
+          const waitTargetZ = nextGate.waitCenterZ - 0.5;
+          if (bot.pos.z > waitTargetZ + 1.8) {
+            outDir.set(bot.aiLaneOffset * 0.7 - bot.pos.x, 0, waitTargetZ - bot.pos.z).normalize();
+          } else {
+            // Playfully hang out inside the waiting plaza!
+            outDir.set(0, 0, 0);
+            if (bot.grounded && bot.aiJumpCooldown <= 0 && this.rng() < 0.025) {
+              bot.jumpBufferTimer = 0.1;
+              bot.aiJumpCooldown = 1.4;
+            }
+          }
+        } else {
+          // Final sprint across Grand Finish Line!
+          outDir.set(bot.aiLaneOffset * 0.5 - bot.pos.x, 0, -12).normalize();
+        }
+        return;
+      }
+
+      // Bot has NOT solved Question (secIdx+1) yet: sprint to Quiz Gate, pause to think & solve!
+      const distToGate = bot.pos.z - gate.quizGateZ;
+      if (distToGate <= 2.4) {
+        outDir.set(0, 0, 0);
+        if (!bot.quizAiThinking) {
+          bot.quizAiThinking = true;
+          bot.quizAiThinkTimer = 2.0 + (1.25 - bot.aiSkill) * 5.0 + this.rng() * 2.6;
+        } else {
+          bot.quizAiThinkTimer -= dt;
+          if (bot.quizAiThinkTimer <= 0) {
+            bot.quizAiThinking = false;
+            bot.quizSolvedCount = secIdx + 1;
+            this.quizSectionPassCount += 1;
+            const orderBonus = Math.max(10, 60 - (this.quizSectionPassCount - 1) * 5);
+            bot.state.roundScore += 100 + orderBonus;
+          }
+        }
+        return;
+      }
+
+      // Sprint through this section's obstacle corridor toward the Quiz Gate
+      if (bot.aiDecisionTimer <= 0) {
+        bot.aiDecisionTimer = 0.4 + this.rng() * 0.4;
+        bot.aiLaneOffset = THREE.MathUtils.clamp(
+          bot.aiLaneOffset + (this.rng() - 0.5) * 4.2,
+          -6.2,
+          6.2
+        );
+      }
+      let targetX = bot.aiLaneOffset;
+      const movingBridge = stage.platforms.find(
+        (p) => p.id === `quiz_bridge_${secIdx}`
+      );
+      if (movingBridge && Math.abs(bot.pos.z - movingBridge.z) < 9) {
+        targetX = movingBridge.x;
+      }
+      for (const b of stage.bumpers) {
+        const dz = bot.pos.z - b.z;
+        const dx = bot.pos.x - b.x;
+        if (dz > 0 && dz < 4.5 && Math.abs(dx) < b.radius + 1.2) {
+          targetX += dx >= 0 ? 3.5 : -3.5;
+        }
+      }
+      outDir.set(targetX - bot.pos.x, 0, -10).normalize();
+      if (bot.grounded && bot.aiJumpCooldown <= 0) {
+        let nearHazard = false;
+        for (const sw of stage.sweepers) {
+          if (Math.hypot(bot.pos.x - sw.x, bot.pos.z - sw.z) < sw.length + 0.8) {
+            nearHazard = this.rng() < 0.09 * bot.aiSkill;
+          }
+        }
+        if (movingBridge && Math.abs(bot.pos.z - (movingBridge.z + 5.5)) < 1.4) {
+          nearHazard = true;
+        }
+        if (nearHazard) {
+          bot.jumpBufferTimer = 0.1;
+          bot.aiJumpCooldown = 0.65;
+        }
+      }
+      return;
+    }
 
     if (category === 'race' && stage.finishZ !== null) {
       if (bot.aiDecisionTimer <= 0) {
@@ -2829,7 +3256,9 @@ export class TumbleGameEngine {
         let focusZ = this.activeStage?.arenaCenter.z ?? 0;
         if (active.length > 0) {
           const lead =
-            this.activeStage && STAGE_MAP[this.activeStage.stageId].category === 'race'
+            this.activeStage &&
+            (STAGE_MAP[this.activeStage.stageId].category === 'race' ||
+              STAGE_MAP[this.activeStage.stageId].category === 'quiz_relay')
               ? active.reduce((best, cur) => (cur.pos.z < best.pos.z ? cur : best), active[0])
               : active[0];
           focusX = lead.pos.x;
@@ -2924,7 +3353,17 @@ export class TumbleGameEngine {
 
     let shouldEnd = this.roundTimeLeft <= 0;
 
-    if (stageMeta.category === 'race') {
+    if (stageMeta.category === 'quiz_relay') {
+      if (finishedRunners.length >= this.runners.length) {
+        shouldEnd = true;
+      } else if (
+        !this.isClassroomRoom &&
+        finishedRunners.some((r) => r.state.isPlayer) &&
+        this.roundTimeLeft > 5.0
+      ) {
+        this.roundTimeLeft = Math.min(this.roundTimeLeft, 4.5);
+      }
+    } else if (stageMeta.category === 'race') {
       if (config.mode === 'solo_knockout' && this.qualifiedCount >= this.qualifyQuota) {
         shouldEnd = true;
       } else if (finishedRunners.length >= this.runners.length) {
@@ -3030,6 +3469,15 @@ export class TumbleGameEngine {
     // 1. Strict deterministic per-round ranking among participants who played THIS round
     const rankedRunners = [...activeRunners].sort((a, b) => {
       if (a.state.grabbedCrown !== b.state.grabbedCrown) return a.state.grabbedCrown ? -1 : 1;
+      if (stageMeta.category === 'quiz_relay') {
+        if (b.state.roundScore !== a.state.roundScore) return b.state.roundScore - a.state.roundScore;
+        if (b.quizSolvedCount !== a.quizSolvedCount) return b.quizSolvedCount - a.quizSolvedCount;
+        if (a.state.finished !== b.state.finished) return a.state.finished ? -1 : 1;
+        if (a.state.finished && b.state.finished) {
+          return (a.state.finishTimeMs ?? 999999) - (b.state.finishTimeMs ?? 999999);
+        }
+        return a.pos.z - b.pos.z;
+      }
       if (stageMeta.category === 'race') {
         if (a.state.finished !== b.state.finished) return a.state.finished ? -1 : 1;
         if (a.state.finished && b.state.finished) {
@@ -3072,7 +3520,10 @@ export class TumbleGameEngine {
       const placementPts = Math.round((30 + placementRatio * 70) * roundWeight);
       const collectedBonus = Math.max(0, r.state.roundScore);
 
-      if (stageMeta.category === 'race') {
+      if (stageMeta.category === 'quiz_relay') {
+        // Quiz Relay: preserve exact quiz + speed + finish bonus points earned across all 10 gates
+        r.state.roundScore = collectedBonus;
+      } else if (stageMeta.category === 'race') {
         const progress = THREE.MathUtils.clamp(-r.pos.z / finishDist, 0, 0.95);
         const completionBonus = r.state.finished ? 25 : Math.round(progress * 15);
         const starBonus = Math.min(100, collectedBonus);
@@ -3112,8 +3563,8 @@ export class TumbleGameEngine {
           r.state.eliminatedRound = this.currentRoundIdx + 1;
         }
       });
-    } else if (this.config.mode === 'solo_cumulative') {
-      // Solo Cumulative Mode: NO elimination between rounds — revive survival fallers for the next round
+    } else if (this.config.mode === 'solo_cumulative' || this.config.mode === 'quiz_relay') {
+      // Solo Cumulative & Quiz Relay: NO elimination between rounds
       rankedRunners.forEach((r) => {
         r.state.eliminated = false;
       });
@@ -3165,8 +3616,8 @@ export class TumbleGameEngine {
         return a.roundRank - b.roundRank;
       }
 
-      if (this.config!.mode === 'solo_cumulative') {
-        // Solo Cumulative: strict cumulativeScore descending, tie-break by current round placement
+      if (this.config!.mode === 'solo_cumulative' || this.config!.mode === 'quiz_relay') {
+        // Solo Cumulative & Quiz Relay: strict cumulativeScore descending, tie-break by current round placement
         if (b.cumulativeScore !== a.cumulativeScore) return b.cumulativeScore - a.cumulativeScore;
         const ordA = activeOrderMap.get(a.id) ?? 9999;
         const ordB = activeOrderMap.get(b.id) ?? 9999;
@@ -3330,6 +3781,47 @@ export class TumbleGameEngine {
           }))
       : [];
 
+    let quizState: QuizHudState | null = null;
+    if (this.activeStage?.stageId === 'quiz_relay' && this.phase === 'playing') {
+      const activeRunners = this.runners.filter((r) => !r.state.eliminated);
+      const waitingCount = activeRunners.filter(
+        (r) => r.quizSolvedCount > this.quizSectionIdx
+      ).length;
+      const passedCurrentGate = Boolean(
+        playerRunner && playerRunner.quizSolvedCount > this.quizSectionIdx
+      );
+      const nextGate = this.activeStage.quizGates[this.quizSectionIdx + 1];
+      const inWaitingPlaza = Boolean(
+        passedCurrentGate &&
+          nextGate &&
+          playerRunner &&
+          playerRunner.pos.z <= nextGate.waitCenterZ + 5.2
+      );
+      quizState = {
+        sectionIndex: this.quizSectionIdx,
+        totalSections: this.activeStage.quizGates.length || 10,
+        subPhase: this.quizSubPhase,
+        alignCountdown:
+          this.quizSubPhase === 'align_countdown'
+            ? Math.max(0, Math.ceil(this.quizAlignTimer))
+            : 0,
+        sectionTimeLeftSec: Math.ceil(this.quizSectionTimeLeft),
+        promptQuestion:
+          !this.isSpectator &&
+          this.quizSubPhase === 'running' &&
+          this.quizPromptActive &&
+          !passedCurrentGate
+            ? this.quizQuestions[this.quizSectionIdx] || null
+            : null,
+        passedCurrentGate,
+        inWaitingPlaza,
+        waitingCount,
+        totalRunners: activeRunners.length,
+        solvedCount: playerRunner?.quizSolvedCount || 0,
+        wrongAttempts: this.quizWrongAttempts,
+      };
+    }
+
     const snapshot: HudSnapshot = {
       phase: this.phase,
       currentRound: this.currentRoundIdx + 1,
@@ -3354,6 +3846,7 @@ export class TumbleGameEngine {
       isSpectator: this.isSpectator,
       spectateTargetId: this.spectateTargetId,
       spectatorTargets,
+      quizState,
     };
     this.callbacks.onHudUpdate(snapshot);
   }

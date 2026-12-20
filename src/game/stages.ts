@@ -137,6 +137,17 @@ export interface PowerUpItem {
   mesh: THREE.Group;
 }
 
+export interface QuizGateSection {
+  index: number; // 0..9
+  waitCenterZ: number;
+  startLineZ: number;
+  startGateZ: number;
+  quizGateZ: number;
+  nextWaitCenterZ: number;
+  startBarrierMesh: THREE.Mesh;
+  quizBarrierMesh: THREE.Mesh;
+}
+
 export interface StageBuildResult {
   group: THREE.Group;
   stageId: StageId;
@@ -150,6 +161,7 @@ export interface StageBuildResult {
   hexMesh: THREE.InstancedMesh | null;
   rings: CollectibleRing[];
   powerUps: PowerUpItem[];
+  quizGates: QuizGateSection[];
   crownGoal: CrownGoal | null;
   finishZ: number | null;
   checkpoints: { z: number; x: number; y: number }[];
@@ -508,10 +520,44 @@ export function buildStage(
   let hexMesh: THREE.InstancedMesh | null = null;
   const rings: CollectibleRing[] = [];
   const powerUps: PowerUpItem[] = [];
+  const quizGates: QuizGateSection[] = [];
   let crownGoal: CrownGoal | null = null;
   let finishZ: number | null = null;
   const checkpoints: { z: number; x: number; y: number }[] = [];
   const spawnPoints: THREE.Vector3[] = [];
+
+  const createQuizBannerTexture = (
+    titleText: string,
+    subtitleText: string,
+    bgHex: string,
+    accentHex: string
+  ): THREE.CanvasTexture => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 512;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = bgHex;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.fillStyle = accentHex;
+    ctx.fillRect(0, 0, canvas.width, 14);
+    ctx.fillRect(0, canvas.height - 14, canvas.width, 14);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '900 50px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(titleText, canvas.width / 2, 52);
+
+    ctx.fillStyle = '#fef08a';
+    ctx.font = '700 24px sans-serif';
+    ctx.fillText(subtitleText, canvas.width / 2, 95);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = maxAnisotropy;
+    return tex;
+  };
 
   const addPowerUp = (type: PowerUpType, x: number, y: number, z: number) => {
     const mesh = createPowerUpMesh(type);
@@ -1230,7 +1276,7 @@ export function buildStage(
     addPowerUp('speed', 0, 1.4, -9.2);
     addPowerUp('star', 6.4, 1.4, 6.4);
     addPowerUp('star', -6.4, 1.4, -6.4);
-  } else {
+  } else if (stageId === 'crown_blitz') {
     // crown_blitz (Final & Team Cumulative Score Stadium!)
     finishZ = null;
     killY = -10;
@@ -1390,16 +1436,349 @@ export function buildStage(
     addPowerUp('shield', 0, 6.0, 4.2);
     addPowerUp('jump', -4.2, 6.0, 0);
     addPowerUp('speed', 4.2, 6.0, 0);
+  } else if (stageId === 'quiz_relay') {
+    // TalesRunner-style 10-Stage Quiz Relay Mega-Track
+    const SECTION_COUNT = 10;
+    const SECTION_LEN = 40;
+    finishZ = -SECTION_COUNT * SECTION_LEN - 1.5;
+    killY = -12;
+    arenaCenter.set(0, 0, -200);
+    arenaRadius = 220;
+    skyTopHex = 0x38bdf8;
+    skyFogHex = 0xe0f2fe;
+    introCamStart.set(16, 22, -48);
+    introCamEnd.set(0, 11, 14);
+    introCamLookAt.set(0, 2, -26);
+
+    addArenaBackdrop(group, -60, 1.0);
+    addArenaBackdrop(group, -200, 1.0);
+    addArenaBackdrop(group, -340, 1.0);
+
+    // 20 side-by-side starting line spawn positions on the exact same starting Z line
+    for (let i = 0; i < 20; i++) {
+      const col = i % 10;
+      const row = Math.floor(i / 10);
+      spawnPoints.push(new THREE.Vector3((col - 4.5) * 1.85, 0.15, 0.8 + row * 1.6));
+    }
+
+    const sectionAccentHexes = [
+      0x0ea5e9, 0x10b981, 0xf59e0b, 0x8b5cf6, 0xf43f5e,
+      0x06b6d4, 0xf97316, 0x6366f1, 0xec4899, 0xeab308,
+    ];
+    const sectionBannerColors = [
+      '#0369a1', '#047857', '#b45309', '#6d28d9', '#be123c',
+      '#0e7490', '#c2410c', '#4338ca', '#be185d', '#a16207',
+    ];
+
+    const startLineMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: 0xfef08a,
+      emissiveIntensity: 0.25,
+      roughness: 0.3,
+    });
+    const gatePillarMat = new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.35,
+      metalness: 0.45,
+    });
+    const waitFenceMat = new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: 0x0284c7,
+      emissiveIntensity: 0.2,
+      roughness: 0.35,
+      metalness: 0.25,
+    });
+
+    for (let s = 0; s < SECTION_COUNT; s++) {
+      const waitCenterZ = -s * SECTION_LEN;
+      const startLineZ = waitCenterZ - 2.6;
+      const startGateZ = waitCenterZ - 4.6;
+      const quizGateZ = waitCenterZ - 33.4;
+      const nextWaitCenterZ = -(s + 1) * SECTION_LEN;
+      const accentHex = sectionAccentHexes[s % sectionAccentHexes.length];
+      const bannerBg = sectionBannerColors[s % sectionBannerColors.length];
+
+      // Checkpoint on every waiting plaza so falling off respawns cleanly at this section's starting line
+      checkpoints.push({ z: waitCenterZ + 0.5, x: 0, y: 0.2 });
+
+      // 1. Waiting & Same-Starting-Line Plaza Deck (22 x 10)
+      addBoxPlatform(`quiz_wait_${s}`, 0, 0, waitCenterZ, 22, 2, 10, 0xf8fafc, {
+        tex: gridTex,
+        repeat: [5, 2],
+        railSides: true,
+      });
+
+      // Painted Starting Line Strip across the waiting deck
+      const startStrip = new THREE.Mesh(new THREE.BoxGeometry(20.6, 0.08, 0.75), startLineMat);
+      startStrip.position.set(0, 0.04, startLineZ);
+      group.add(startStrip);
+
+      // Waiting Plaza Corner Glow Bollards
+      for (const sx of [-10.4, 10.4]) {
+        const bollard = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 2.2, 10), waitFenceMat);
+        bollard.position.set(sx, 1.1, startGateZ);
+        bollard.castShadow = true;
+        group.add(bollard);
+      }
+
+      // Starting Gate Energy Barrier (holds all runners behind the exact same starting line during countdown & waiting)
+      const startBarrierMat = new THREE.MeshStandardMaterial({
+        color: 0x22d3ee,
+        emissive: 0x06b6d4,
+        emissiveIntensity: 0.55,
+        transparent: true,
+        opacity: 0.42,
+        roughness: 0.15,
+        side: THREE.DoubleSide,
+      });
+      const startBarrierMesh = new THREE.Mesh(new THREE.BoxGeometry(20.4, 3.6, 0.35), startBarrierMat);
+      startBarrierMesh.position.set(0, 1.8, startGateZ);
+      group.add(startBarrierMesh);
+
+      // Overhead Waiting Space Sign for Stages 2..10
+      if (s > 0) {
+        const waitSignTex = createQuizBannerTexture(
+          `STAGE ${s + 1} 대기 공간`,
+          '모두 같은 출발선에서 출발!',
+          '#0f172a',
+          '#38bdf8'
+        );
+        const waitSign = new THREE.Mesh(
+          new THREE.BoxGeometry(10.5, 2.1, 0.45),
+          new THREE.MeshStandardMaterial({ map: waitSignTex, roughness: 0.35 })
+        );
+        waitSign.position.set(0, 5.4, waitCenterZ - 4.4);
+        group.add(waitSign);
+      }
+
+      // 2. Obstacle Sprint Corridor (from waitCenterZ - 5 to waitCenterZ - 35, length 30)
+      const corridorCenterZ = waitCenterZ - 20;
+      const variant = s % 5;
+
+      if (variant === 0) {
+        // Variant A: Speed Belt Sprint + Twin Pinball Bumpers
+        addBoxPlatform(`quiz_cor_${s}`, 0, 0, corridorCenterZ, 16, 2, 30, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 7],
+          railSides: true,
+        });
+        addBoxPlatform(`quiz_boost_${s}`, 0, 0.08, waitCenterZ - 14, 5.6, 0.18, 12, 0x0ea5e9, {
+          tex: boostTex,
+          repeat: [1, 3],
+          conveyorZ: -7.5,
+        });
+        for (const [bx, bz] of [
+          [-3.8, waitCenterZ - 22],
+          [3.8, waitCenterZ - 22],
+          [0, waitCenterZ - 27],
+        ]) {
+          const bm = createBumperMesh(1.3, 2.3, accentHex);
+          bm.position.set(bx, 0, bz);
+          group.add(bm);
+          bumpers.push({ x: bx, y: 0, z: bz, radius: 1.35, height: 2.3, impulse: 13.5, pulseTimer: 0, mesh: bm });
+        }
+        addPowerUp('speed', 0, 1.35, waitCenterZ - 11);
+      } else if (variant === 1) {
+        // Variant B: Rotating Sweeper Bar + Side Bumpers + Bonus Star
+        addBoxPlatform(`quiz_cor_${s}`, 0, 0, corridorCenterZ, 16, 2, 30, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 7],
+          railSides: true,
+        });
+        const swMesh = createSweeperMesh(7.2, true, 0.38, 0xf43f5e);
+        swMesh.position.set(0, 0.72, waitCenterZ - 19);
+        group.add(swMesh);
+        sweepers.push({
+          x: 0,
+          y: 0.72,
+          z: waitCenterZ - 19,
+          length: 7.2,
+          doubleSided: true,
+          beamRadius: 0.4,
+          angle: s * 0.6,
+          omega: s % 2 === 0 ? 1.85 : -1.85,
+          accel: 0,
+          maxOmega: 2.0,
+          knockback: 13,
+          mesh: swMesh,
+        });
+        addPowerUp('jump', -4.2, 1.35, waitCenterZ - 12);
+        addPowerUp('star', 4.2, 1.35, waitCenterZ - 26);
+      } else if (variant === 2) {
+        // Variant C: Twin Swinging Pendulums + Shield
+        addBoxPlatform(`quiz_cor_${s}`, 0, 0, corridorCenterZ, 16, 2, 30, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 7],
+          railSides: true,
+        });
+        const pConfigs: [number, number][] = [
+          [waitCenterZ - 15, 0],
+          [waitCenterZ - 25, Math.PI],
+        ];
+        pConfigs.forEach(([pz, phase]) => {
+          const gantry = createArchway(15.5, 10.2, 0x64748b, false, maxAnisotropy);
+          gantry.position.set(0, 0, pz);
+          group.add(gantry);
+
+          const pG = new THREE.Group();
+          pG.position.set(0, 10.2, pz);
+          const rope = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.13, 0.13, 8.2, 8),
+            new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.6, roughness: 0.35 })
+          );
+          rope.position.y = -4.1;
+          const ball = new THREE.Mesh(
+            new THREE.SphereGeometry(1.45, 18, 14),
+            new THREE.MeshStandardMaterial({
+              color: accentHex,
+              roughness: 0.28,
+              metalness: 0.18,
+            })
+          );
+          ball.position.y = -8.2;
+          ball.castShadow = true;
+          pG.add(rope, ball);
+          group.add(pG);
+
+          pendulums.push({
+            pivotX: 0,
+            pivotY: 10.2,
+            pivotZ: pz,
+            ropeLen: 8.2,
+            ballRadius: 1.45,
+            maxAngle: 0.72,
+            speed: 2.1,
+            phase,
+            curX: 0,
+            curY: 2.0,
+            curZ: pz,
+            pivotGroup: pG,
+          });
+        });
+        addPowerUp('shield', 0, 1.35, waitCenterZ - 10);
+        addPowerUp('star', 0, 1.35, waitCenterZ - 20);
+      } else if (variant === 3) {
+        // Variant D: Trampoline Jump Pads + Moving Center Bridge
+        addBoxPlatform(`quiz_cor_a_${s}`, 0, 0, waitCenterZ - 10.5, 16, 2, 11, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 3],
+          railSides: true,
+        });
+        addBoxPlatform(`quiz_bounce_${s}`, 0, 0.25, waitCenterZ - 13.8, 5.2, 0.5, 3.6, 0xf43f5e, {
+          bouncy: true,
+          bounceVelocity: 14.5,
+        });
+        addBoxPlatform(`quiz_bridge_${s}`, 0, 0.3, waitCenterZ - 21, 9.5, 1.6, 10, accentHex, {
+          movingX: { amp: 3.4, speed: 1.65, phase: s * 0.9 },
+        });
+        addBoxPlatform(`quiz_cor_b_${s}`, 0, 0, waitCenterZ - 30.5, 16, 2, 9, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 2],
+          railSides: true,
+        });
+        addPowerUp('speed', 4.6, 1.35, waitCenterZ - 10);
+      } else {
+        // Variant E: Zig-Zag Bumper Gauntlet + Sweeper + Shockwave
+        addBoxPlatform(`quiz_cor_${s}`, 0, 0, corridorCenterZ, 16, 2, 30, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 7],
+          railSides: true,
+        });
+        const zigPts: [number, number][] = [
+          [-4.2, waitCenterZ - 12],
+          [4.2, waitCenterZ - 12],
+          [0, waitCenterZ - 18],
+          [-4.5, waitCenterZ - 25],
+          [4.5, waitCenterZ - 25],
+        ];
+        zigPts.forEach(([bx, bz], bi) => {
+          const bm = createBumperMesh(1.25, 2.2, bi % 2 === 0 ? 0xf59e0b : accentHex);
+          bm.position.set(bx, 0, bz);
+          group.add(bm);
+          bumpers.push({ x: bx, y: 0, z: bz, radius: 1.3, height: 2.2, impulse: 13.5, pulseTimer: 0, mesh: bm });
+        });
+        addPowerUp('shockwave', 0, 1.35, waitCenterZ - 12);
+        addPowerUp('star', 0, 1.35, waitCenterZ - 25);
+      }
+
+      // 3. Quiz Gate Archway + Locked Barrier at quizGateZ
+      const archGroup = new THREE.Group();
+      archGroup.position.set(0, 0, quizGateZ);
+
+      const leftPillar = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.78, 7.6, 14), gatePillarMat);
+      leftPillar.position.set(-8.1, 3.8, 0);
+      leftPillar.castShadow = true;
+      const rightPillar = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.78, 7.6, 14), gatePillarMat);
+      rightPillar.position.set(8.1, 3.8, 0);
+      rightPillar.castShadow = true;
+
+      const signTex = createQuizBannerTexture(
+        `QUIZ ${s + 1} / ${SECTION_COUNT}`,
+        '정답을 맞혀야 관문을 통과할 수 있어요!',
+        bannerBg,
+        '#fde047'
+      );
+      const topSign = new THREE.Mesh(
+        new THREE.BoxGeometry(17.8, 2.5, 1.1),
+        new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.32, metalness: 0.1 })
+      );
+      topSign.position.set(0, 7.8, 0);
+      topSign.castShadow = true;
+      archGroup.add(leftPillar, rightPillar, topSign);
+      group.add(archGroup);
+
+      // Glowing Rose-Amber Quiz Barrier Wall (blocks passage until solved!)
+      const quizBarrierMat = new THREE.MeshStandardMaterial({
+        color: 0xf43f5e,
+        emissive: 0xe11d48,
+        emissiveIntensity: 0.65,
+        transparent: true,
+        opacity: 0.56,
+        roughness: 0.12,
+        side: THREE.DoubleSide,
+      });
+      const quizBarrierMesh = new THREE.Mesh(new THREE.BoxGeometry(15.6, 6.4, 0.45), quizBarrierMat);
+      quizBarrierMesh.position.set(0, 3.2, quizGateZ);
+      group.add(quizBarrierMesh);
+
+      quizGates.push({
+        index: s,
+        waitCenterZ,
+        startLineZ,
+        startGateZ,
+        quizGateZ,
+        nextWaitCenterZ,
+        startBarrierMesh,
+        quizBarrierMesh,
+      });
+    }
+
+    // 4. Grand Golden Finish Plaza right past Quiz Gate 10!
+    const finalPlazaZ = -SECTION_COUNT * SECTION_LEN - 2;
+    addBoxPlatform('quiz_finish_plaza', 0, 0, finalPlazaZ, 24, 2, 16, 0xf8fafc, {
+      tex: finishTex,
+      repeat: [6, 4],
+      railSides: true,
+    });
+    const finishArch = createArchway(21, 9.5, 0xf59e0b, true, maxAnisotropy);
+    finishArch.position.set(0, 0, finishZ);
+    group.add(finishArch);
   }
 
   const dispose = () => {
     group.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
         obj.geometry.dispose();
+        const disposeMat = (m: THREE.Material) => {
+          if ('map' in m && (m as THREE.MeshStandardMaterial).map) {
+            (m as THREE.MeshStandardMaterial).map?.dispose();
+          }
+          m.dispose();
+        };
         if (Array.isArray(obj.material)) {
-          obj.material.forEach((m) => m.dispose());
+          obj.material.forEach(disposeMat);
         } else {
-          obj.material.dispose();
+          disposeMat(obj.material);
         }
       }
     });
@@ -1418,6 +1797,7 @@ export function buildStage(
     hexMesh,
     rings,
     powerUps,
+    quizGates,
     crownGoal,
     finishZ,
     checkpoints,

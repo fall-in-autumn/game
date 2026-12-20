@@ -30,6 +30,8 @@ export const RoundResultOverlay: React.FC<RoundResultOverlayProps> = ({
   const stageMeta = STAGE_MAP[summary.stageId];
   const isPodium = phase === 'podium';
 
+  const isQuizRelay = summary.mode === 'quiz_relay';
+
   const topRunners = [...summary.participants]
     .sort((a, b) => {
       if (summary.mode === 'solo_knockout') {
@@ -37,7 +39,7 @@ export const RoundResultOverlay: React.FC<RoundResultOverlayProps> = ({
         if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
         return b.cumulativeScore - a.cumulativeScore;
       }
-      if (summary.mode === 'solo_cumulative' || isPodium) {
+      if (summary.mode === 'solo_cumulative' || isQuizRelay || isPodium) {
         if (b.cumulativeScore !== a.cumulativeScore) return b.cumulativeScore - a.cumulativeScore;
         return a.roundRank - b.roundRank;
       }
@@ -50,13 +52,19 @@ export const RoundResultOverlay: React.FC<RoundResultOverlayProps> = ({
   const headline = isSpectator
     ? isPodium
       ? `최종 우승: ${summary.winnerName}`
+      : isQuizRelay
+      ? `10문제 퀴즈 릴레이 종료 · 1위 ${summary.winnerName}`
       : `라운드 종료 · 1위 ${summary.winnerName}`
     : isPodium
     ? summary.playerWonCrown
       ? '최종 우승! 크라운 획득'
       : `매치 종료 · 우승: ${summary.winnerName}`
     : summary.playerWonCrown
-    ? '최종 라운드 우승!'
+    ? isQuizRelay
+      ? '10문제 퀴즈 릴레이 1위 우승!'
+      : '최종 라운드 우승!'
+    : isQuizRelay
+    ? `퀴즈 릴레이 완료! 최종 ${summary.playerRank}위`
     : isSoloCumulative
     ? `라운드 완료! 현재 누적 ${summary.playerRank}위`
     : summary.playerEliminated
@@ -66,9 +74,15 @@ export const RoundResultOverlay: React.FC<RoundResultOverlayProps> = ({
   const subline = isPodium
     ? summary.mode === 'team_cumulative'
       ? `총 ${summary.totalRounds}라운드 팀 누적 점수전 결과`
+      : isQuizRelay
+      ? '총 10문제 퀴즈 릴레이 최종 결과'
       : isSoloCumulative
       ? `총 ${summary.totalRounds}라운드 개인 누적 점수전 결과`
       : `총 ${summary.totalRounds}라운드 개인 탈락전 결과`
+    : isQuizRelay
+    ? isSpectator
+      ? `10문제 퀴즈 릴레이 · ${stageMeta.name} · 교사 관전 중계`
+      : `10문제 퀴즈 릴레이 · ${stageMeta.name} · 내 순위 ${summary.playerRank}위`
     : isSpectator
     ? `라운드 ${summary.roundIndex + 1} / ${summary.totalRounds} · ${stageMeta.name} · 교사 관전 중계`
     : `라운드 ${summary.roundIndex + 1} / ${summary.totalRounds} · ${stageMeta.name} · 내 순위 ${summary.playerRank}위`;

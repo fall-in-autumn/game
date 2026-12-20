@@ -1,11 +1,15 @@
+import type { QuizQuestion } from './quizData';
+import { cloneDefaultQuizQuestions } from './quizData';
+
 export type StageId =
   | 'obstacle_sprint'
   | 'whirly_seesaw'
   | 'hex_drop'
   | 'jump_sweeper'
-  | 'crown_blitz';
+  | 'crown_blitz'
+  | 'quiz_relay';
 
-export type StageCategory = 'race' | 'survival' | 'points_final';
+export type StageCategory = 'race' | 'survival' | 'points_final' | 'quiz_relay';
 
 export interface StageMeta {
   id: StageId;
@@ -69,7 +73,19 @@ export const STAGES: StageMeta[] = [
     durationSec: 55,
     accentHex: '#f59e0b',
   },
+  {
+    id: 'quiz_relay',
+    name: '테일즈 퀴즈 릴레이',
+    subtitle: 'Quiz Relay (10 Stages)',
+    category: 'quiz_relay',
+    categoryLabel: '퀴즈 릴레이',
+    description: '같은 출발선에서 달려 총 10개의 퀴즈 관문을 돌파하세요! 정답을 맞혀야 다음 대기 공간으로 통과할 수 있습니다.',
+    durationSec: 360,
+    accentHex: '#22d3ee',
+  },
 ];
+
+export const REGULAR_STAGES: StageMeta[] = STAGES.filter((s) => s.id !== 'quiz_relay');
 
 export const STAGE_MAP: Record<StageId, StageMeta> = STAGES.reduce(
   (acc, stage) => {
@@ -80,7 +96,7 @@ export const STAGE_MAP: Record<StageId, StageMeta> = STAGES.reduce(
 );
 
 export type RoundCount = 1 | 3 | 5 | 7;
-export type GameMode = 'solo_knockout' | 'solo_cumulative' | 'team_cumulative';
+export type GameMode = 'solo_knockout' | 'solo_cumulative' | 'team_cumulative' | 'quiz_relay';
 export type StagePickMode = 'random' | 'manual';
 export type PatternType = 'solid' | 'twotone' | 'stripe' | 'star';
 export type VisorStyle = 'classic' | 'happy' | 'cool' | 'wink';
@@ -143,6 +159,7 @@ export interface MatchConfig {
   teamElimination: boolean;
   stagePickMode: StagePickMode;
   selectedStages: StageId[];
+  quizQuestions?: QuizQuestion[];
 }
 
 export const DEFAULT_MATCH_CONFIG: MatchConfig = {
@@ -152,6 +169,7 @@ export const DEFAULT_MATCH_CONFIG: MatchConfig = {
   teamElimination: false,
   stagePickMode: 'random',
   selectedStages: ['obstacle_sprint', 'hex_drop', 'crown_blitz'],
+  quizQuestions: cloneDefaultQuizQuestions(),
 };
 
 export type PowerUpType = 'speed' | 'jump' | 'shield' | 'shockwave' | 'star';
@@ -213,6 +231,21 @@ export type GamePhase =
   | 'round_result'
   | 'podium';
 
+export interface QuizHudState {
+  sectionIndex: number;
+  totalSections: number;
+  subPhase: 'align_countdown' | 'running';
+  alignCountdown: number;
+  sectionTimeLeftSec: number;
+  promptQuestion: QuizQuestion | null;
+  passedCurrentGate: boolean;
+  inWaitingPlaza: boolean;
+  waitingCount: number;
+  totalRunners: number;
+  solvedCount: number;
+  wrongAttempts: number;
+}
+
 export interface HudSnapshot {
   phase: GamePhase;
   currentRound: number;
@@ -237,6 +270,7 @@ export interface HudSnapshot {
   isSpectator: boolean;
   spectateTargetId: string;
   spectatorTargets: SpectatorTargetInfo[];
+  quizState: QuizHudState | null;
 }
 
 export interface RoundSummary {
@@ -302,11 +336,19 @@ export interface MatchRecordDoc {
 }
 
 export function buildPlaylist(config: MatchConfig): StageId[] {
+  if (config.mode === 'quiz_relay') {
+    return ['quiz_relay'];
+  }
   const count = config.roundCount;
   if (config.stagePickMode === 'manual') {
     const out: StageId[] = [];
     for (let i = 0; i < count; i++) {
-      out.push(config.selectedStages[i] || STAGES[i % STAGES.length].id);
+      const candidate = config.selectedStages[i];
+      out.push(
+        candidate && candidate !== 'quiz_relay'
+          ? candidate
+          : REGULAR_STAGES[i % REGULAR_STAGES.length].id
+      );
     }
     return out;
   }

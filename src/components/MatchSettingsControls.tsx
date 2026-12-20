@@ -1,17 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { Check, ChevronDown, Minus, Plus, Shuffle } from 'lucide-react';
+import { BookOpenCheck, Check, ChevronDown, Minus, Plus, Shuffle } from 'lucide-react';
 import { soundEngine } from '../game/audio';
+import { sanitizeQuizQuestions } from '../game/quizData';
 import {
   GameMode,
   MAX_TEAMS,
   MatchConfig,
   MIN_TEAMS,
+  REGULAR_STAGES,
   RoundCount,
   STAGE_MAP,
   StageId,
-  STAGES,
   TEAMS,
 } from '../game/types';
+import { QuizEditorModal } from './QuizEditorModal';
 
 interface MatchSettingsControlsProps {
   config: MatchConfig;
@@ -29,6 +31,7 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
   compact = false,
 }) => {
   const [activeSlotIdx, setActiveSlotIdx] = useState(0);
+  const [quizEditorOpen, setQuizEditorOpen] = useState(false);
 
   useEffect(() => {
     if (activeSlotIdx >= config.roundCount) {
@@ -37,21 +40,49 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
   }, [config.roundCount, activeSlotIdx]);
 
   const safeTeamCount = Math.max(MIN_TEAMS, Math.min(MAX_TEAMS, Math.trunc(config.teamCount || 2)));
+  const isQuizRelay = config.mode === 'quiz_relay';
+  const quizList = sanitizeQuizQuestions(config.quizQuestions);
+  const mcCount = quizList.filter((q) => q.type === 'multiple_choice').length;
+  const saCount = quizList.length - mcCount;
 
   const handleModeChange = (mode: GameMode) => {
     soundEngine.playClick();
     if (mode === 'team_cumulative') {
+      const nextRoundCount = config.mode === 'quiz_relay' ? 3 : config.roundCount;
+      const nextStages = Array.from({ length: nextRoundCount }, (_, i) => {
+        const cur = config.selectedStages[i];
+        return cur && cur !== 'quiz_relay' ? cur : REGULAR_STAGES[i % REGULAR_STAGES.length].id;
+      });
       onChangeConfig({
         ...config,
         mode: 'team_cumulative',
+        roundCount: nextRoundCount,
+        selectedStages: nextStages,
         teamCount: safeTeamCount,
         teamElimination:
-          config.roundCount > 1 && safeTeamCount >= 3 ? config.teamElimination : false,
+          nextRoundCount > 1 && safeTeamCount >= 3 ? config.teamElimination : false,
+      });
+    } else if (mode === 'quiz_relay') {
+      onChangeConfig({
+        ...config,
+        mode: 'quiz_relay',
+        roundCount: 1,
+        stagePickMode: 'random',
+        selectedStages: ['quiz_relay'],
+        teamElimination: false,
+        quizQuestions: quizList,
       });
     } else {
+      const nextRoundCount = config.mode === 'quiz_relay' ? 3 : config.roundCount;
+      const nextStages = Array.from({ length: nextRoundCount }, (_, i) => {
+        const cur = config.selectedStages[i];
+        return cur && cur !== 'quiz_relay' ? cur : REGULAR_STAGES[i % REGULAR_STAGES.length].id;
+      });
       onChangeConfig({
         ...config,
         mode,
+        roundCount: nextRoundCount,
+        selectedStages: nextStages,
         teamElimination: false,
       });
     }
@@ -82,7 +113,12 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
     soundEngine.playClick();
     const nextStages: StageId[] = [];
     for (let i = 0; i < roundCount; i++) {
-      nextStages.push(config.selectedStages[i] || STAGES[i % STAGES.length].id);
+      const candidate = config.selectedStages[i];
+      nextStages.push(
+        candidate && candidate !== 'quiz_relay'
+          ? candidate
+          : REGULAR_STAGES[i % REGULAR_STAGES.length].id
+      );
     }
     onChangeConfig({
       ...config,
@@ -99,7 +135,12 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
     soundEngine.playClick();
     const nextStages: StageId[] = [];
     for (let i = 0; i < config.roundCount; i++) {
-      nextStages.push(config.selectedStages[i] || STAGES[i % STAGES.length].id);
+      const candidate = config.selectedStages[i];
+      nextStages.push(
+        candidate && candidate !== 'quiz_relay'
+          ? candidate
+          : REGULAR_STAGES[i % REGULAR_STAGES.length].id
+      );
     }
     onChangeConfig({ ...config, stagePickMode, selectedStages: nextStages });
   };
@@ -109,7 +150,7 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
     soundEngine.playClick();
     const updated = [...config.selectedStages];
     while (updated.length < config.roundCount) {
-      updated.push(STAGES[updated.length % STAGES.length].id);
+      updated.push(REGULAR_STAGES[updated.length % REGULAR_STAGES.length].id);
     }
     updated[activeSlotIdx] = stageId;
     onChangeConfig({ ...config, selectedStages: updated });
@@ -123,18 +164,20 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
     soundEngine.playClick();
     const nextStages: StageId[] = [];
     for (let i = 0; i < config.roundCount; i++) {
-      nextStages.push(STAGES[Math.floor(Math.random() * STAGES.length)].id);
+      nextStages.push(REGULAR_STAGES[Math.floor(Math.random() * REGULAR_STAGES.length)].id);
     }
     onChangeConfig({ ...config, selectedStages: nextStages });
   };
 
   const selectedStageInActiveSlot =
-    config.selectedStages[activeSlotIdx] || STAGES[activeSlotIdx % STAGES.length].id;
+    config.selectedStages[activeSlotIdx] && config.selectedStages[activeSlotIdx] !== 'quiz_relay'
+      ? config.selectedStages[activeSlotIdx]
+      : REGULAR_STAGES[activeSlotIdx % REGULAR_STAGES.length].id;
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Row 1: 3 Dropdown Selectors */}
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+      {/* Row 1: Dropdown Selectors */}
+      <div className={`grid grid-cols-1 gap-2.5 ${isQuizRelay ? 'sm:grid-cols-1' : 'sm:grid-cols-3'}`}>
         {/* Dropdown 1: Game Mode */}
         <label className="flex flex-col gap-1">
           <span className="text-[11px] font-bold text-slate-400">게임모드</span>
@@ -148,49 +191,81 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
               <option value="solo_knockout">개인 탈락전</option>
               <option value="solo_cumulative">개인 누적 점수전</option>
               <option value="team_cumulative">팀 누적 점수전</option>
+              <option value="quiz_relay">퀴즈 릴레이 (10문제)</option>
             </select>
             <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           </div>
         </label>
 
-        {/* Dropdown 2: Round Count */}
-        <label className="flex flex-col gap-1">
-          <span className="text-[11px] font-bold text-slate-400">라운드 수</span>
-          <div className="relative">
-            <select
-              disabled={disabled}
-              value={config.roundCount}
-              onChange={(e) => handleRoundCountChange(Number(e.target.value) as RoundCount)}
-              className="w-full appearance-none rounded-xl border border-white/15 bg-slate-950 py-2.5 pl-3 pr-9 text-xs font-bold text-white outline-none transition-colors hover:border-amber-400/60 focus:border-amber-400 disabled:opacity-60"
-            >
-              <option value={1}>단판 (1라운드)</option>
-              <option value={3}>3라운드</option>
-              <option value={5}>5라운드</option>
-              <option value={7}>7라운드</option>
-            </select>
-            <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          </div>
-        </label>
+        {!isQuizRelay && (
+          <>
+            {/* Dropdown 2: Round Count */}
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-bold text-slate-400">라운드 수</span>
+              <div className="relative">
+                <select
+                  disabled={disabled}
+                  value={config.roundCount}
+                  onChange={(e) => handleRoundCountChange(Number(e.target.value) as RoundCount)}
+                  className="w-full appearance-none rounded-xl border border-white/15 bg-slate-950 py-2.5 pl-3 pr-9 text-xs font-bold text-white outline-none transition-colors hover:border-amber-400/60 focus:border-amber-400 disabled:opacity-60"
+                >
+                  <option value={1}>단판 (1라운드)</option>
+                  <option value={3}>3라운드</option>
+                  <option value={5}>5라운드</option>
+                  <option value={7}>7라운드</option>
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              </div>
+            </label>
 
-        {/* Dropdown 3: Stage Selection Mode */}
-        <label className="flex flex-col gap-1">
-          <span className="text-[11px] font-bold text-slate-400">스테이지 선택</span>
-          <div className="relative">
-            <select
-              disabled={disabled}
-              value={config.stagePickMode}
-              onChange={(e) =>
-                handleStagePickModeChange(e.target.value as 'random' | 'manual')
-              }
-              className="w-full appearance-none rounded-xl border border-white/15 bg-slate-950 py-2.5 pl-3 pr-9 text-xs font-bold text-white outline-none transition-colors hover:border-emerald-400/60 focus:border-emerald-400 disabled:opacity-60"
-            >
-              <option value="random">랜덤 스테이지</option>
-              <option value="manual">스테이지 직접 선택</option>
-            </select>
-            <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          </div>
-        </label>
+            {/* Dropdown 3: Stage Selection Mode */}
+            <label className="flex flex-col gap-1">
+              <span className="text-[11px] font-bold text-slate-400">스테이지 선택</span>
+              <div className="relative">
+                <select
+                  disabled={disabled}
+                  value={config.stagePickMode}
+                  onChange={(e) =>
+                    handleStagePickModeChange(e.target.value as 'random' | 'manual')
+                  }
+                  className="w-full appearance-none rounded-xl border border-white/15 bg-slate-950 py-2.5 pl-3 pr-9 text-xs font-bold text-white outline-none transition-colors hover:border-emerald-400/60 focus:border-emerald-400 disabled:opacity-60"
+                >
+                  <option value="random">랜덤 스테이지</option>
+                  <option value="manual">스테이지 직접 선택</option>
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              </div>
+            </label>
+          </>
+        )}
       </div>
+
+      {/* Quiz Relay Info & 10-Question Editor Bar */}
+      {isQuizRelay && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5">
+          <div className="flex flex-col gap-0.5">
+            <span className="text-xs font-extrabold text-amber-200">
+              10구간 단체 퀴즈 달리기 · 객관식 {mcCount} / 단답형 {saCount}
+            </span>
+            <span className="text-[11px] font-medium text-slate-300">
+              정답을 맞혀야 관문을 통과하며, 구간마다 대기 공간에 모인 뒤 같은 출발선에서 동시 출발합니다.
+            </span>
+          </div>
+          {!disabled && (
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                setQuizEditorOpen(true);
+              }}
+              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/60 bg-amber-400 px-3.5 py-2 text-xs font-black text-slate-950 shadow-sm transition-colors hover:bg-amber-300 whitespace-nowrap"
+            >
+              <BookOpenCheck className="h-3.5 w-3.5" />
+              퀴즈 10문제 편집
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Team Count + Random Shuffle Bar when Team Mode is active */}
       {config.mode === 'team_cumulative' && (
@@ -272,7 +347,7 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
       )}
 
       {/* Row 2: Visible Stage List Picker when Manual Mode is active */}
-      {config.stagePickMode === 'manual' && (
+      {!isQuizRelay && config.stagePickMode === 'manual' && (
         <div className="rounded-xl border border-white/10 bg-slate-950/80 p-3">
           {/* Round Slots Header */}
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -294,7 +369,11 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
           {/* Round Slots Selector */}
           <div className="mb-3 flex flex-wrap gap-1.5">
             {Array.from({ length: config.roundCount }).map((_, idx) => {
-              const stageId = config.selectedStages[idx] || STAGES[idx % STAGES.length].id;
+              const rawStageId = config.selectedStages[idx];
+              const stageId =
+                rawStageId && rawStageId !== 'quiz_relay'
+                  ? rawStageId
+                  : REGULAR_STAGES[idx % REGULAR_STAGES.length].id;
               const meta = STAGE_MAP[stageId];
               const isActive = idx === activeSlotIdx;
               return (
@@ -330,7 +409,7 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
               compact ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-5'
             }`}
           >
-            {STAGES.map((stage) => {
+            {REGULAR_STAGES.map((stage) => {
               const isPicked = selectedStageInActiveSlot === stage.id;
               return (
                 <button
@@ -362,6 +441,18 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
           </div>
         </div>
       )}
+
+      <QuizEditorModal
+        open={quizEditorOpen}
+        questions={quizList}
+        onSave={(nextQuestions) =>
+          onChangeConfig({
+            ...config,
+            quizQuestions: nextQuestions,
+          })
+        }
+        onClose={() => setQuizEditorOpen(false)}
+      />
     </div>
   );
 };

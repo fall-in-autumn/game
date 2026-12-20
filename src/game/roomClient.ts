@@ -31,10 +31,12 @@ import {
   GameMode,
   MAX_TEAMS,
   MIN_TEAMS,
+  REGULAR_STAGES,
   RoundSummary,
   StageId,
   STAGES,
 } from './types';
+import { sanitizeQuizQuestions } from './quizData';
 
 export interface RoomClientCallbacks {
   onJoined: (clientId: string, room: RoomSnapshot) => void;
@@ -50,6 +52,7 @@ export interface RoomClientCallbacks {
 }
 
 const VALID_STAGE_IDS: StageId[] = STAGES.map((s) => s.id);
+const VALID_REGULAR_STAGE_IDS: StageId[] = REGULAR_STAGES.map((s) => s.id);
 const MOTION_THROTTLE_PLAYING_MS = 650;
 const MOTION_THROTTLE_WAITING_MS = 900;
 const HEARTBEAT_INTERVAL_MS = 11_000;
@@ -68,6 +71,7 @@ function shuffleArray<T>(items: T[]): T[] {
 function parseGameMode(raw: unknown): GameMode {
   if (raw === 'team_cumulative') return 'team_cumulative';
   if (raw === 'solo_cumulative') return 'solo_cumulative';
+  if (raw === 'quiz_relay') return 'quiz_relay';
   return 'solo_knockout';
 }
 
@@ -106,20 +110,29 @@ function logRoomFirestoreError(
 }
 
 function sanitizeRoomSettings(settings: RoomMatchSettings): RoomMatchSettings {
-  const validRounds = [1, 3, 5, 7];
-  const roundCount = validRounds.includes(settings.roundCount)
-    ? settings.roundCount
-    : DEFAULT_MATCH_CONFIG.roundCount;
   const mode = parseGameMode(settings.mode);
+  const validRounds = [1, 3, 5, 7];
+  const roundCount =
+    mode === 'quiz_relay'
+      ? 1
+      : validRounds.includes(settings.roundCount)
+        ? settings.roundCount
+        : DEFAULT_MATCH_CONFIG.roundCount;
   const rawTeamCount = Math.trunc(Number(settings.teamCount) || 2);
   const teamCount = Math.max(MIN_TEAMS, Math.min(MAX_TEAMS, rawTeamCount));
   const stagePickMode = settings.stagePickMode === 'manual' ? 'manual' : 'random';
   const selectedStages: StageId[] = [];
-  for (let i = 0; i < roundCount; i++) {
-    const candidate = settings.selectedStages[i];
-    selectedStages.push(
-      VALID_STAGE_IDS.includes(candidate) ? candidate : VALID_STAGE_IDS[i % VALID_STAGE_IDS.length]
-    );
+  if (mode === 'quiz_relay') {
+    selectedStages.push('quiz_relay');
+  } else {
+    for (let i = 0; i < roundCount; i++) {
+      const candidate = settings.selectedStages[i];
+      selectedStages.push(
+        VALID_REGULAR_STAGE_IDS.includes(candidate)
+          ? candidate
+          : VALID_REGULAR_STAGE_IDS[i % VALID_REGULAR_STAGE_IDS.length]
+      );
+    }
   }
   return {
     roundCount,
@@ -131,6 +144,7 @@ function sanitizeRoomSettings(settings: RoomMatchSettings): RoomMatchSettings {
         : false,
     stagePickMode,
     selectedStages,
+    quizQuestions: sanitizeQuizQuestions(settings.quizQuestions),
     teacherMode: settings.teacherMode === 'player' ? 'player' : 'spectator',
     fillWithBots: settings.fillWithBots !== false,
   };
@@ -397,6 +411,7 @@ export class ClassroomRoomClient {
           teamElimination: Boolean(d.teamElimination),
           stagePickMode: d.stagePickMode,
           selectedStages: Array.isArray(d.selectedStages) ? d.selectedStages : [],
+          quizQuestions: d.quizQuestions,
           teacherMode: d.teacherMode,
           fillWithBots: Boolean(d.fillWithBots),
         });
@@ -631,6 +646,7 @@ export class ClassroomRoomClient {
         stagePickMode: settings.stagePickMode,
         selectedStages: settings.selectedStages,
         playlist,
+        quizQuestions: sanitizeQuizQuestions(settings.quizQuestions),
         teacherMode: settings.teacherMode,
         fillWithBots: Boolean(settings.fillWithBots),
         currentRoundIdx: 0,
@@ -765,6 +781,7 @@ export class ClassroomRoomClient {
         teamElimination: Boolean(d.teamElimination),
         stagePickMode: d.stagePickMode,
         selectedStages: Array.isArray(d.selectedStages) ? d.selectedStages : [],
+        quizQuestions: d.quizQuestions,
         teacherMode: d.teacherMode,
         fillWithBots: Boolean(d.fillWithBots),
       });
@@ -911,6 +928,7 @@ export class ClassroomRoomClient {
       stagePickMode: settings.stagePickMode,
       selectedStages: settings.selectedStages,
       playlist,
+      quizQuestions: sanitizeQuizQuestions(settings.quizQuestions),
       teacherMode: settings.teacherMode,
       fillWithBots: settings.fillWithBots,
       updatedAt: serverTimestamp(),
@@ -1260,9 +1278,9 @@ export class ClassroomRoomClient {
     const code = this.activeRoomCode;
     const cid = this.clientId;
     void updateDoc(doc(db, 'rooms', code, 'members', cid), {
-      x: Math.round(clamp(motion.x, -490, 490) * 100) / 100,
-      y: Math.round(clamp(motion.y, -490, 490) * 100) / 100,
-      z: Math.round(clamp(motion.z, -490, 490) * 100) / 100,
+      x: Math.round(clamp(motion.x, -590, 590) * 100) / 100,
+      y: Math.round(clamp(motion.y, -590, 590) * 100) / 100,
+      z: Math.round(clamp(motion.z, -590, 590) * 100) / 100,
       yaw: Math.round(clamp(motion.yaw, -95, 95) * 100) / 100,
       vx: Math.round(clamp(motion.vx, -95, 95) * 100) / 100,
       vz: Math.round(clamp(motion.vz, -95, 95) * 100) / 100,

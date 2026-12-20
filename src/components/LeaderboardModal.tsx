@@ -286,12 +286,16 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
                           <span className="text-slate-300">
                             {m.mode === 'team_cumulative'
                               ? `팀전 (${m.teamName})`
+                              : m.mode === 'quiz_relay'
+                              ? '퀴즈 릴레이'
                               : m.mode === 'solo_cumulative'
                               ? '개인 누적 점수전'
                               : '개인 탈락전'}
                           </span>
                           <span className="text-slate-500">·</span>
-                          <span className="text-xs text-slate-400">{m.roundCount}라운드</span>
+                          <span className="text-xs text-slate-400">
+                            {m.mode === 'quiz_relay' ? '10문제' : `${m.roundCount}라운드`}
+                          </span>
                         </div>
                         <span className="font-mono-num font-semibold text-white">
                           +{m.earnedScore.toLocaleString()}점

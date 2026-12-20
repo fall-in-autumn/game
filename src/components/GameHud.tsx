@@ -1,5 +1,16 @@
 import React, { useRef } from 'react';
-import { Eye, LogOut, Music, UserMinus, Video, Volume2, VolumeX, WifiOff } from 'lucide-react';
+import {
+  CheckCircle2,
+  Eye,
+  FastForward,
+  LogOut,
+  Music,
+  UserMinus,
+  Video,
+  Volume2,
+  VolumeX,
+  WifiOff,
+} from 'lucide-react';
 import { RoomMember } from '../game/roomTypes';
 import { HudSnapshot, STAGE_MAP, TEAMS } from '../game/types';
 
@@ -18,6 +29,7 @@ interface GameHudProps {
   onJump: () => void;
   onDive: () => void;
   onSelectSpectateTarget?: (targetId: string) => void;
+  onAdvanceQuizSection?: () => void;
 }
 
 export const GameHud: React.FC<GameHudProps> = ({
@@ -35,6 +47,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onJump,
   onDive,
   onSelectSpectateTarget,
+  onAdvanceQuizSection,
 }) => {
   const stageMeta = STAGE_MAP[hud.stageId];
   const joyBaseRef = useRef<HTMLDivElement | null>(null);
@@ -70,6 +83,13 @@ export const GameHud: React.FC<GameHudProps> = ({
 
   const isTeamMode = hud.teamStandings.length > 0;
   const playerTeam = hud.playerTeamId !== null ? TEAMS[hud.playerTeamId] : null;
+  const quiz = hud.quizState;
+  const canSkipQuizWait =
+    Boolean(quiz && onAdvanceQuizSection && hud.phase === 'playing') &&
+    quiz!.subPhase === 'running' &&
+    quiz!.sectionIndex < quiz!.totalSections - 1 &&
+    ((!roomCode && quiz!.passedCurrentGate) ||
+      (isRoomHost && (quiz!.passedCurrentGate || hud.isSpectator) && quiz!.waitingCount > 0));
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4">
@@ -78,9 +98,15 @@ export const GameHud: React.FC<GameHudProps> = ({
         {/* Top-Left: Round & Stage Metadata */}
         <div className="hud-panel pointer-events-auto rounded-xl px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
-            <span className="font-mono-num font-bold text-amber-400">
-              라운드 {hud.currentRound}/{hud.totalRounds}
-            </span>
+            {quiz ? (
+              <span className="font-mono-num font-bold text-amber-400">
+                QUIZ {quiz.sectionIndex + 1}/{quiz.totalSections}
+              </span>
+            ) : (
+              <span className="font-mono-num font-bold text-amber-400">
+                라운드 {hud.currentRound}/{hud.totalRounds}
+              </span>
+            )}
             <span aria-hidden="true">·</span>
             <span>{stageMeta.categoryLabel}</span>
             {roomCode && (
@@ -114,21 +140,53 @@ export const GameHud: React.FC<GameHudProps> = ({
 
         {/* Top-Center: Timer */}
         <div className="hud-panel rounded-xl px-5 py-2 text-center">
-          <span className="block text-[11px] font-semibold text-slate-400">남은 시간</span>
+          <span className="block text-[11px] font-semibold text-slate-400">
+            {quiz
+              ? quiz.subPhase === 'align_countdown'
+                ? `${quiz.sectionIndex + 1}구간 출발 대기`
+                : `${quiz.sectionIndex + 1}번 구간 제한`
+              : '남은 시간'}
+          </span>
           <span
             className={`font-mono-num text-2xl font-extrabold ${
-              hud.timeLeftSec <= 10 && hud.phase === 'playing' ? 'text-rose-400' : 'text-white'
+              quiz
+                ? quiz.subPhase === 'running' && quiz.sectionTimeLeftSec <= 8 && hud.phase === 'playing'
+                  ? 'text-rose-400'
+                  : 'text-white'
+                : hud.timeLeftSec <= 10 && hud.phase === 'playing'
+                  ? 'text-rose-400'
+                  : 'text-white'
             }`}
           >
-            {String(Math.floor(hud.timeLeftSec / 60)).padStart(2, '0')}:
-            {String(hud.timeLeftSec % 60).padStart(2, '0')}
+            {quiz
+              ? quiz.subPhase === 'align_countdown'
+                ? `${quiz.alignCountdown}초`
+                : `${String(Math.floor(quiz.sectionTimeLeftSec / 60)).padStart(2, '0')}:${String(
+                    quiz.sectionTimeLeftSec % 60
+                  ).padStart(2, '0')}`
+              : `${String(Math.floor(hud.timeLeftSec / 60)).padStart(2, '0')}:${String(
+                  hud.timeLeftSec % 60
+                ).padStart(2, '0')}`}
           </span>
         </div>
 
         {/* Top-Right: Progress / Team Cumulative Scoreboard + Exit */}
         <div className="flex items-start gap-2">
           <div className="hud-panel rounded-xl px-4 py-2.5 text-right">
-            {isTeamMode ? (
+            {quiz ? (
+              <div>
+                <span className="block text-[11px] font-semibold text-slate-400">
+                  {hud.isSpectator
+                    ? '대기 공간 통과자'
+                    : `대기 공간 ${quiz.waitingCount}/${quiz.totalRunners}명 · 내 점수`}
+                </span>
+                <span className="font-mono-num text-lg font-extrabold text-white">
+                  {hud.isSpectator
+                    ? `${quiz.waitingCount} / ${quiz.totalRunners}명`
+                    : `${hud.playerRoundScore}점 · ${quiz.solvedCount}/${quiz.totalSections}문제`}
+                </span>
+              </div>
+            ) : isTeamMode ? (
               <div className="flex max-w-[300px] flex-wrap items-center justify-end gap-x-3 gap-y-1">
                 {hud.teamStandings.map((t) => (
                   <div
@@ -221,8 +279,67 @@ export const GameHud: React.FC<GameHudProps> = ({
             <p className="mt-1 text-xs text-slate-300">{stageMeta.description}</p>
           </div>
         )}
+        {hud.phase === 'playing' && quiz && quiz.subPhase === 'align_countdown' && (
+          <div className="flex flex-col items-center">
+            <div className="hud-panel-strong rounded-2xl border border-sky-400/50 px-5 py-2 text-center">
+              <p className="font-display text-sm font-black text-sky-300">
+                STAGE {quiz.sectionIndex + 1} / {quiz.totalSections} · 모두 같은 출발선 정렬!
+              </p>
+            </div>
+            {quiz.alignCountdown > 0 && (
+              <div className="font-display mt-1 text-7xl font-black text-amber-400 drop-shadow-[0_6px_24px_rgba(15,23,42,0.85)]">
+                {quiz.alignCountdown}
+              </div>
+            )}
+          </div>
+        )}
+        {hud.phase === 'playing' &&
+          quiz &&
+          quiz.subPhase === 'running' &&
+          quiz.passedCurrentGate &&
+          !hud.playerFinished &&
+          quiz.sectionIndex < quiz.totalSections - 1 && (
+            <div className="hud-panel-strong pointer-events-auto flex flex-wrap items-center justify-center gap-3 rounded-2xl border border-emerald-400/50 bg-emerald-950/75 px-4 py-2.5 shadow-lg">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-emerald-200">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                <span>
+                  {quiz.sectionIndex + 1}번 퀴즈 통과! 다음 구간 대기 공간 ({quiz.waitingCount}/
+                  {quiz.totalRunners}명 · {quiz.sectionTimeLeftSec}초 후 동시 출발)
+                </span>
+              </div>
+              {canSkipQuizWait && (
+                <button
+                  type="button"
+                  onClick={onAdvanceQuizSection}
+                  className="flex items-center gap-1 rounded-lg bg-emerald-400 px-3 py-1 text-[11px] font-black text-slate-950 transition-colors hover:bg-emerald-300"
+                >
+                  <FastForward className="h-3.5 w-3.5" />
+                  다음 구간 바로 출발
+                </button>
+              )}
+            </div>
+          )}
+        {hud.phase === 'playing' &&
+          hud.isSpectator &&
+          canSkipQuizWait &&
+          quiz &&
+          !quiz.passedCurrentGate && (
+            <div className="hud-panel-strong pointer-events-auto mt-2 flex items-center gap-2 rounded-xl border border-sky-400/40 px-3.5 py-2 text-xs">
+              <span className="font-bold text-sky-200">
+                대기 공간 도착 {quiz.waitingCount}/{quiz.totalRunners}명
+              </span>
+              <button
+                type="button"
+                onClick={onAdvanceQuizSection}
+                className="flex items-center gap-1 rounded-lg bg-sky-400 px-2.5 py-1 text-[11px] font-black text-slate-950 hover:bg-sky-300"
+              >
+                <FastForward className="h-3 w-3" />
+                다음 구간 출발
+              </button>
+            </div>
+          )}
         {hud.phase === 'playing' && hud.statusBanner && (
-          <div className="hud-panel-strong rounded-xl px-5 py-2 font-display text-base font-extrabold text-amber-300 shadow-lg">
+          <div className="hud-panel-strong mt-2 rounded-xl px-5 py-2 font-display text-base font-extrabold text-amber-300 shadow-lg">
             {hud.statusBanner}
           </div>
         )}

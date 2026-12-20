@@ -32,6 +32,7 @@ import { ClassroomPanel } from './components/ClassroomPanel';
 import { ControlsModal } from './components/ControlsModal';
 import { GameHud } from './components/GameHud';
 import { LeaderboardModal } from './components/LeaderboardModal';
+import { QuizGateModal } from './components/QuizGateModal';
 import { RoundResultOverlay } from './components/RoundResultOverlay';
 import { WardrobeModal } from './components/WardrobeModal';
 
@@ -491,7 +492,9 @@ export default function App() {
               soloWins:
                 prev.soloWins +
                 (summary.playerWonCrown &&
-                (summary.mode === 'solo_knockout' || summary.mode === 'solo_cumulative')
+                (summary.mode === 'solo_knockout' ||
+                  summary.mode === 'solo_cumulative' ||
+                  summary.mode === 'quiz_relay')
                   ? 1
                   : 0),
               teamWins: prev.teamWins + (summary.playerWonCrown && summary.mode === 'team_cumulative' ? 1 : 0),
@@ -1089,6 +1092,17 @@ export default function App() {
           onJump={() => engineRef.current?.triggerPlayerJump()}
           onDive={() => engineRef.current?.triggerPlayerDive()}
           onSelectSpectateTarget={(id) => engineRef.current?.setSpectateTarget(id)}
+          onAdvanceQuizSection={() => engineRef.current?.advanceQuizSectionEarly()}
+        />
+      )}
+
+      {/* TalesRunner-style Quiz Gate Modal (Blocks gate passage until answered correctly) */}
+      {isInMatch && hud && !hud.isSpectator && hud.quizState?.promptQuestion && (
+        <QuizGateModal
+          quizState={hud.quizState}
+          onSubmitAnswer={(payload) =>
+            Boolean(engineRef.current?.submitQuizAnswer(payload)?.correct)
+          }
         />
       )}
 

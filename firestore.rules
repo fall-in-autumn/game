@@ -59,7 +59,7 @@ service cloud.firestore {
     }
 
     function isValidCoord(val) {
-      return (val is int || val is float) && val >= -500 && val <= 500;
+      return (val is int || val is float) && val >= -600 && val <= 600;
     }
 
     function isValidVelocity(val) {
@@ -71,11 +71,18 @@ service cloud.firestore {
         && arr.size() >= 1
         && arr.size() <= 7
         && arr[0] is string
-        && arr.toSet().hasOnly(['obstacle_sprint', 'whirly_seesaw', 'hex_drop', 'jump_sweeper', 'crown_blitz']);
+        && arr.toSet().hasOnly(['obstacle_sprint', 'whirly_seesaw', 'hex_drop', 'jump_sweeper', 'crown_blitz', 'quiz_relay']);
     }
 
     function isValidStageId(val) {
-      return val is string && val in ['obstacle_sprint', 'whirly_seesaw', 'hex_drop', 'jump_sweeper', 'crown_blitz'];
+      return val is string && val in ['obstacle_sprint', 'whirly_seesaw', 'hex_drop', 'jump_sweeper', 'crown_blitz', 'quiz_relay'];
+    }
+
+    function isValidQuizQuestions(arr) {
+      return arr is list
+        && arr.size() >= 1
+        && arr.size() <= 10
+        && arr[0] is map;
     }
 
     // Entity Validation Blueprints (Anti-Update-Gap)
@@ -151,7 +158,7 @@ service cloud.firestore {
         && data.uid == userId
         && data.uid == request.auth.uid
         && isValidId(data.uid)
-        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative']
+        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative', 'quiz_relay']
         && data.roundCount is int && data.roundCount in [1, 3, 5, 7]
         && data.placement is int && data.placement >= 1 && data.placement <= 20
         && isNonNegInt(data.earnedScore, 100000)
@@ -170,20 +177,21 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'roomCode', 'hostClientId', 'status', 'mode', 'roundCount',
           'teamCount', 'teamElimination', 'stagePickMode', 'selectedStages',
-          'playlist', 'teacherMode', 'fillWithBots', 'currentRoundIdx',
+          'playlist', 'quizQuestions', 'teacherMode', 'fillWithBots', 'currentRoundIdx',
           'matchSeed', 'roundSeq', 'latestResultId', 'createdAt', 'updatedAt'
         ])
         && data.roomCode == roomCode
         && isValidRoomCode(data.roomCode)
         && isValidClientId(data.hostClientId)
         && data.status is string && data.status in ['waiting', 'playing', 'round_result', 'podium', 'closed']
-        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative']
+        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative', 'quiz_relay']
         && data.roundCount is int && data.roundCount in [1, 3, 5, 7]
         && data.teamCount is int && data.teamCount >= 2 && data.teamCount <= 8
         && data.teamElimination is bool
         && data.stagePickMode is string && data.stagePickMode in ['random', 'manual']
         && isValidStageList(data.selectedStages)
         && isValidStageList(data.playlist)
+        && (!('quizQuestions' in data) || isValidQuizQuestions(data.quizQuestions))
         && data.teacherMode is string && data.teacherMode in ['spectator', 'player']
         && data.fillWithBots is bool
         && data.currentRoundIdx is int && data.currentRoundIdx >= 0 && data.currentRoundIdx <= 6
@@ -257,7 +265,7 @@ service cloud.firestore {
         && data.roundIndex is int && data.roundIndex >= 0 && data.roundIndex <= 6
         && data.totalRounds is int && data.totalRounds in [1, 3, 5, 7]
         && isValidStageId(data.stageId)
-        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative']
+        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative', 'quiz_relay']
         && data.isFinalRound is bool
         && data.winnerName is string && data.winnerName.size() >= 1 && data.winnerName.size() <= 32
         && data.winnerTeamId is int && data.winnerTeamId >= -1 && data.winnerTeamId <= 7
@@ -409,7 +417,7 @@ service cloud.firestore {
           // Action 1: Update Room Match Settings & Teacher Mode
           incoming().diff(existing()).affectedKeys().hasOnly([
             'mode', 'roundCount', 'teamCount', 'teamElimination',
-            'stagePickMode', 'selectedStages', 'playlist',
+            'stagePickMode', 'selectedStages', 'playlist', 'quizQuestions',
             'teacherMode', 'fillWithBots', 'updatedAt'
           ])
           ||
