@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -40,6 +40,7 @@ interface ClassroomPanelProps {
   room: RoomSnapshot | null;
   myClientId: string | null;
   connected: boolean;
+  roomBusy?: boolean;
   roomError: string | null;
   authError?: string | null;
   collapsed?: boolean;
@@ -79,6 +80,7 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
   room,
   myClientId,
   connected,
+  roomBusy = false,
   roomError,
   authError,
   collapsed: controlledCollapsed,
@@ -128,6 +130,7 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
 
   const [inSoloLobby, setInSoloLobby] = useState(false);
   const [nicknameInput, setNicknameInput] = useState(defaultNickname);
+  const userEditedNicknameRef = useRef(false);
   const [roomCodeInput, setRoomCodeInput] = useState(
     normalizeDigits(initialRoomCode).slice(0, 6)
   );
@@ -137,8 +140,14 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
   const [teamsShuffledToast, setTeamsShuffledToast] = useState(false);
 
   useEffect(() => {
-    setNicknameInput(defaultNickname);
-  }, [defaultNickname]);
+    if (!userEditedNicknameRef.current && !room) {
+      setNicknameInput(defaultNickname);
+    }
+  }, [defaultNickname, room]);
+
+  useEffect(() => {
+    userEditedNicknameRef.current = false;
+  }, [portal]);
 
   useEffect(() => {
     if (initialRoomCode && !room) {
@@ -406,14 +415,17 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
                     type="text"
                     maxLength={18}
                     value={nicknameInput}
-                    onChange={(e) => setNicknameInput(e.target.value)}
+                    onChange={(e) => {
+                      userEditedNicknameRef.current = true;
+                      setNicknameInput(e.target.value);
+                    }}
                     placeholder="닉네임 (예: 의리T)"
                     className="h-12 flex-1 rounded-2xl border border-white/15 bg-slate-950/90 px-4 text-sm font-extrabold text-white placeholder-slate-500 outline-none focus:border-amber-400"
                   />
 
                   <button
                     type="button"
-                    disabled={!connected}
+                    disabled={!connected || roomBusy}
                     onClick={() => {
                       soundEngine.playClick();
                       onCreateRoom(nicknameInput.trim() || '선생님', teacherDraftSettings);
@@ -421,7 +433,7 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
                     className="flex h-12 items-center justify-center gap-2 rounded-2xl bg-amber-400 px-7 font-display text-base font-black text-slate-950 shadow-[0_6px_24px_rgba(245,158,11,0.35)] transition-transform hover:bg-amber-300 active:scale-[0.98] disabled:opacity-50 whitespace-nowrap"
                   >
                     <DoorOpen className="h-5 w-5" />
-                    {connected ? '방 만들기' : '연결 중...'}
+                    {!connected ? '연결 중...' : roomBusy ? '방 생성 중...' : '방 만들기'}
                   </button>
 
                   <button
@@ -497,8 +509,11 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
                     required
                     maxLength={18}
                     value={nicknameInput}
-                    onChange={(e) => setNicknameInput(e.target.value)}
-                    placeholder="내 닉네임"
+                    onChange={(e) => {
+                      userEditedNicknameRef.current = true;
+                      setNicknameInput(e.target.value);
+                    }}
+                    placeholder="내 닉네임 (예: 김철수)"
                     className="h-12 flex-1 rounded-2xl border border-white/15 bg-slate-950/90 px-4 text-sm font-extrabold text-white placeholder-slate-500 outline-none focus:border-sky-400"
                   />
 
@@ -518,11 +533,11 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
 
                   <button
                     type="submit"
-                    disabled={!connected || normalizeDigits(roomCodeInput).length !== 6}
+                    disabled={!connected || roomBusy || normalizeDigits(roomCodeInput).length !== 6}
                     className="flex h-12 items-center justify-center gap-2 rounded-2xl bg-sky-400 px-6 font-display text-base font-black text-slate-950 shadow-[0_6px_24px_rgba(56,189,248,0.35)] transition-transform hover:bg-sky-300 active:scale-[0.98] disabled:opacity-50 whitespace-nowrap"
                   >
                     <DoorOpen className="h-5 w-5" />
-                    방 입장
+                    {roomBusy ? '입장 중...' : '방 입장'}
                   </button>
                 </div>
 
@@ -880,7 +895,7 @@ export const ClassroomPanel: React.FC<ClassroomPanelProps> = ({
                       <div className="flex items-center justify-between">
                         <span className="text-slate-400">문제당 제한시간</span>
                         <span className="font-mono-num font-bold text-cyan-300">
-                          {room.settings.quizTimeLimitSec || 25}초
+                          {room.settings.quizTimeLimitSec || 45}초
                         </span>
                       </div>
                     </>

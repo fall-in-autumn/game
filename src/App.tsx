@@ -164,6 +164,7 @@ export default function App() {
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const [myClientId, setMyClientId] = useState<string | null>(null);
   const [roomConnected, setRoomConnected] = useState(false);
+  const [roomBusy, setRoomBusy] = useState(false);
   const [roomError, setRoomError] = useState<string | null>(null);
 
   const [phase, setPhase] = useState<GamePhase>('lobby');
@@ -188,6 +189,7 @@ export default function App() {
   const soloConfigRef = useRef<MatchConfig>(soloConfig);
   const roomRef = useRef<RoomSnapshot | null>(null);
   const myClientIdRef = useRef<string | null>(null);
+  const roomNicknameLockRef = useRef<string | null>(null);
   const phaseRef = useRef<GamePhase>('lobby');
   const matchBestRaceMsRef = useRef<number | null>(null);
   const matchRoundsQualifiedRef = useRef<number>(0);
@@ -286,8 +288,9 @@ export default function App() {
             visorStyle: loaded.visorStyle,
             hatType: loaded.hatType,
           };
-          engineRef.current?.updatePlayerProfile(loadedAppearance, loaded.displayName);
-          if (roomRef.current) {
+          const activeName = roomNicknameLockRef.current || loaded.displayName;
+          engineRef.current?.updatePlayerProfile(loadedAppearance, activeName);
+          if (roomRef.current && !roomNicknameLockRef.current) {
             roomClientRef.current?.updateProfile(loaded.displayName, loadedAppearance);
           }
         } catch (err) {
@@ -310,8 +313,9 @@ export default function App() {
             bestRaceMs: guestRef.current.bestRaceMs,
           };
           setProfile(fallbackProfile);
-          engineRef.current?.updatePlayerProfile(fallbackApp, fallbackName);
-          if (roomRef.current) {
+          const activeName = roomNicknameLockRef.current || fallbackName;
+          engineRef.current?.updatePlayerProfile(fallbackApp, activeName);
+          if (roomRef.current && !roomNicknameLockRef.current) {
             roomClientRef.current?.updateProfile(fallbackName, fallbackApp);
           }
         }
@@ -319,7 +323,7 @@ export default function App() {
         setProfile(null);
         engineRef.current?.updatePlayerProfile(
           guestRef.current.appearance,
-          guestRef.current.displayName
+          roomNicknameLockRef.current || guestRef.current.displayName
         );
       }
     });
@@ -334,6 +338,7 @@ export default function App() {
         roomRef.current = nextRoom;
         setMyClientId(clientId);
         setRoom(nextRoom);
+        setRoomBusy(false);
         setRoomError(null);
       },
       onState: (nextRoom) => {
@@ -390,14 +395,17 @@ export default function App() {
       onClosed: (reason) => {
         roomRef.current = null;
         myClientIdRef.current = null;
+        roomNicknameLockRef.current = null;
         setRoom(null);
         setMyClientId(null);
+        setRoomBusy(false);
         setRoundSummary(null);
         setRoomError(reason);
         engineRef.current?.syncLobbyMembers([], null);
         engineRef.current?.enterLobby();
       },
       onError: (message) => {
+        setRoomBusy(false);
         setRoomError(message);
       },
       onConnectionChange: (connected) => {
@@ -644,36 +652,46 @@ export default function App() {
 
   const handleCreateRoom = useCallback(
     (nickname: string, settings: RoomMatchSettings) => {
-      if (routeState.portal !== 'teacher') return;
+      if (routeState.portal !== 'teacher' || roomBusy) return;
       setRoomError(null);
-      const cleanName = sanitizeDisplayName(nickname);
+      setRoomBusy(true);
+      const cleanName = sanitizeDisplayName(nickname || '선생님');
+      roomNicknameLockRef.current = cleanName;
+      engineRef.current?.updatePlayerProfile(currentAppearance, cleanName);
       roomClientRef.current?.createRoom(cleanName, currentAppearance, settings);
     },
-    [currentAppearance, routeState.portal]
+    [currentAppearance, roomBusy, routeState.portal]
   );
 
   const handleJoinRoom = useCallback(
     (roomCode: string, nickname: string) => {
+      if (roomBusy) return;
       setRoomError(null);
-      const cleanName = sanitizeDisplayName(nickname);
+      setRoomBusy(true);
+      const cleanName = sanitizeDisplayName(nickname || '학생');
+      roomNicknameLockRef.current = cleanName;
       if (!profileRef.current) {
         const nextGuest = { ...guestRef.current, displayName: cleanName };
         saveGuestStore(nextGuest);
         setGuestStore(nextGuest);
-        engineRef.current?.updatePlayerProfile(nextGuest.appearance, cleanName);
       }
+      engineRef.current?.updatePlayerProfile(currentAppearance, cleanName);
       roomClientRef.current?.joinRoom(roomCode, cleanName, currentAppearance);
     },
-    [currentAppearance]
+    [currentAppearance, roomBusy]
   );
 
   const handleLeaveRoom = useCallback(() => {
     roomClientRef.current?.leaveRoom();
     roomRef.current = null;
     myClientIdRef.current = null;
+    roomNicknameLockRef.current = null;
     setRoom(null);
     setMyClientId(null);
+    setRoomBusy(false);
     setRoomError(null);
+    engineRef.current?.syncLobbyMembers([], null);
+    engineRef.current?.enterLobby();
   }, []);
 
   const handleUpdateRoomSettings = useCallback((settings: RoomMatchSettings) => {
@@ -684,6 +702,7 @@ export default function App() {
   const handleUpdateRoomNickname = useCallback(
     (nickname: string) => {
       const cleanName = sanitizeDisplayName(nickname);
+      roomNicknameLockRef.current = cleanName;
       if (!profileRef.current) {
         const nextGuest = { ...guestRef.current, displayName: cleanName };
         saveGuestStore(nextGuest);
@@ -959,6 +978,7 @@ export default function App() {
           room={room}
           myClientId={myClientId}
           connected={roomConnected}
+          roomBusy={roomBusy}
           roomError={roomError}
           authError={authError}
           collapsed={lobbyPanelCollapsed}
@@ -966,7 +986,7 @@ export default function App() {
           defaultNickname={
             portal === 'teacher'
               ? profile?.displayName || '선생님'
-              : currentDisplayName
+              : profile?.displayName || (guestStore.displayName !== '텀블 러너' ? guestStore.displayName : '')
           }
           currentAppearance={currentAppearance}
           user={user}

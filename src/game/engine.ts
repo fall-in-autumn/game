@@ -714,7 +714,7 @@ export class TumbleGameEngine {
       selectedStages: [...config.selectedStages],
       quizQuestions: sanitizeQuizQuestions(config.quizQuestions),
       quizItemsEnabled: config.quizItemsEnabled !== false,
-      quizTimeLimitSec: Math.max(10, Math.min(60, Math.trunc(config.quizTimeLimitSec || 25))),
+      quizTimeLimitSec: Math.max(10, Math.min(60, Math.trunc(config.quizTimeLimitSec || 45))),
     };
     this.playlist = buildPlaylist(this.config);
     this.currentRoundIdx = 0;
@@ -756,13 +756,19 @@ export class TumbleGameEngine {
 
   public startRoomTournament(room: RoomSnapshot, myClientId: string): void {
     soundEngine.unlock();
+    // Release focus from any lobby nickname/code inputs so WASD/Arrows/Space work immediately
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    this.keys.clear();
     this.isClassroomRoom = true;
-    this.isRoomHost = room.hostClientId === myClientId;
+    this.isRoomHost = Boolean(myClientId && room.hostClientId === myClientId);
     this.myClientId = myClientId;
     this.matchSeed = room.matchSeed || 1;
     const myMember = room.members.find((m) => m.clientId === myClientId);
     this.isSpectator = Boolean(
-      myMember && myMember.role === 'teacher' && room.settings.teacherMode === 'spectator'
+      (this.isRoomHost || myMember?.role === 'teacher') &&
+        room.settings.teacherMode === 'spectator'
     );
     this.spectateTargetId = 'overview';
     const safeTeamCount = Math.max(
@@ -778,7 +784,7 @@ export class TumbleGameEngine {
       teamElimination: room.settings.teamElimination,
       quizQuestions: sanitizeQuizQuestions(room.settings.quizQuestions),
       quizItemsEnabled: room.settings.quizItemsEnabled !== false,
-      quizTimeLimitSec: Math.max(10, Math.min(60, Math.trunc(room.settings.quizTimeLimitSec || 25))),
+      quizTimeLimitSec: Math.max(10, Math.min(60, Math.trunc(room.settings.quizTimeLimitSec || 45))),
     };
     this.playlist = room.playlist.length > 0 ? [...room.playlist] : buildPlaylist(this.config);
     this.currentRoundIdx = room.currentRoundIdx;
@@ -790,7 +796,7 @@ export class TumbleGameEngine {
     );
 
     activeHumans.forEach((m, idx) => {
-      const isLocal = !this.isSpectator && m.clientId === myClientId;
+      const isLocal = !this.isSpectator && Boolean(myClientId && m.clientId === myClientId);
       const teamId =
         this.config!.mode === 'team_cumulative'
           ? m.teamId !== null
@@ -815,6 +821,31 @@ export class TumbleGameEngine {
         roundRank: idx + 1,
       });
     });
+
+    // Guarantee non-spectator local player ALWAYS spawns with their own controllable character
+    // even if a transient Firestore snapshot missed their member document
+    if (!this.isSpectator && !this.participants.some((p) => p.isPlayer)) {
+      const fallbackIdx = this.participants.length;
+      const fallbackTeamId =
+        this.config.mode === 'team_cumulative' ? fallbackIdx % this.config.teamCount : null;
+      this.participants.unshift({
+        id: myClientId || 'local_player',
+        name: myMember?.nickname || this.playerDisplayName || '학생',
+        isPlayer: true,
+        isRemote: false,
+        teamId: fallbackTeamId,
+        appearance: myMember ? { ...myMember.appearance } : { ...this.playerAppearance },
+        eliminated: false,
+        cumulativeScore: 0,
+        roundScore: 0,
+        finished: false,
+        finishTimeMs: null,
+        survivedSec: 0,
+        ringsCollected: 0,
+        grabbedCrown: false,
+        roundRank: 1,
+      });
+    }
 
     // Add AI bots if enabled, or add demo bots if Teacher started solo in spectator mode with 0 students
     const desiredTotal = room.settings.fillWithBots

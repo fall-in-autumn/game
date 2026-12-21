@@ -272,7 +272,7 @@ service cloud.firestore {
         && data.isFinalRound is bool
         && data.winnerName is string && data.winnerName.size() >= 1 && data.winnerName.size() <= 32
         && data.winnerTeamId is int && data.winnerTeamId >= -1 && data.winnerTeamId <= 7
-        && data.participants is list && data.participants.size() >= 1 && data.participants.size() <= 32
+        && data.participants is list && data.participants.size() >= 1 && data.participants.size() <= 50
         && data.participants[0] is map
         && data.teamStandings is list && data.teamStandings.size() <= 8
         && (data.teamStandings.size() == 0 || data.teamStandings[0] is map)
@@ -441,7 +441,7 @@ service cloud.firestore {
 
         allow list: if isValidRoomCode(roomCode)
           && resource.data.roomCode == roomCode
-          && request.query.limit <= 32
+          && request.query.limit <= 50
           && exists(/databases/$(database)/documents/rooms/$(roomCode));
 
         allow create: if isValidRoomCode(roomCode)

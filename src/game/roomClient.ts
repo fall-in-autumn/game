@@ -37,6 +37,10 @@ import {
   STAGES,
 } from './types';
 import { sanitizeQuizQuestions } from './quizData';
+import {
+  isSupabaseRealtimeConfigured,
+  SupabaseRealtimeRoomClient,
+} from './supabaseRoomClient';
 
 export interface RoomClientCallbacks {
   onJoined: (clientId: string, room: RoomSnapshot) => void;
@@ -53,11 +57,12 @@ export interface RoomClientCallbacks {
 
 const VALID_STAGE_IDS: StageId[] = STAGES.map((s) => s.id);
 const VALID_REGULAR_STAGE_IDS: StageId[] = REGULAR_STAGES.map((s) => s.id);
-const MOTION_THROTTLE_PLAYING_MS = 650;
-const MOTION_THROTTLE_WAITING_MS = 900;
-const HEARTBEAT_INTERVAL_MS = 11_000;
-const PRESENCE_CHECK_INTERVAL_MS = 5_000;
-const DISCONNECT_TIMEOUT_MS = 28_000;
+const MOTION_THROTTLE_WAITING_MS = 6_000;
+const SCORE_THROTTLE_MS = 900;
+const HEARTBEAT_INTERVAL_MS = 45_000;
+const PRESENCE_CHECK_INTERVAL_MS = 10_000;
+const DISCONNECT_TIMEOUT_MS = 95_000;
+const MAX_ROOM_MEMBERS_QUERY = 50;
 
 function shuffleArray<T>(items: T[]): T[] {
   const arr = [...items];
@@ -111,6 +116,28 @@ function logRoomFirestoreError(
     },
   };
   console.error('Firestore Room Error:', JSON.stringify(errInfo));
+}
+
+function formatRoomFirestoreError(error: unknown, fallback: string): string {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  if (
+    code.includes('resource-exhausted') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota exceeded')
+  ) {
+    return 'Firebase 무료 일일 사용량(할당량)을 초과했습니다. 내일(태평양 자정) 자동 초기화되거나 Firebase 콘솔에서 할당량을 업그레이드해 주세요.';
+  }
+  if (code.includes('permission-denied') || msg.includes('missing or insufficient permissions')) {
+    return '요청 권한이 거부되었습니다. 방이 이미 시작되었거나 닫혔는지 확인해 주세요.';
+  }
+  if (code.includes('unavailable') || msg.includes('offline') || msg.includes('network')) {
+    return '네트워크 연결이 불안정합니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.';
+  }
+  return fallback;
 }
 
 function sanitizeRoomSettings(settings: RoomMatchSettings): RoomMatchSettings {
@@ -177,13 +204,15 @@ type InternalMemberRecord = RoomMember & {
   localSeenAtMs: number;
 };
 
-export class ClassroomRoomClient {
+class FirestoreClassroomRoomClient {
   private callbacks: RoomClientCallbacks;
   private clientId: string = randomClientId();
   private activeRoomCode: string | null = null;
   private isHost = false;
   private roomMeta: InternalRoomMeta | null = null;
   private membersMap = new Map<string, InternalMemberRecord>();
+  private selfMemberBackup: InternalMemberRecord | null = null;
+  private opSeq = 0;
 
   private unsubRoom: Unsubscribe | null = null;
   private unsubMembers: Unsubscribe | null = null;
@@ -195,7 +224,7 @@ export class ClassroomRoomClient {
   private lastRoundSeq = -1;
   private lastAppliedResultId = '';
 
-  // Quota-safe motion throttling + guaranteed critical state flush
+  // Quota-safe adaptive motion throttling + guaranteed critical state flush
   private lastMotionSentAt = 0;
   private lastSentMotion: Omit<RemoteRunnerMotion, 'clientId'> | null = null;
   private motionWriteInFlight = false;
@@ -275,6 +304,7 @@ export class ClassroomRoomClient {
     this.isHost = false;
     this.roomMeta = null;
     this.membersMap.clear();
+    this.selfMemberBackup = null;
     this.lastStatus = null;
     this.lastRoundSeq = -1;
     this.lastAppliedResultId = '';
@@ -393,7 +423,7 @@ export class ClassroomRoomClient {
     const membersQuery = query(
       collection(db, 'rooms', roomCode, 'members'),
       where('roomCode', '==', roomCode),
-      limit(32)
+      limit(MAX_ROOM_MEMBERS_QUERY)
     );
 
     this.unsubRoom = onSnapshot(
@@ -421,7 +451,7 @@ export class ClassroomRoomClient {
           selectedStages: Array.isArray(d.selectedStages) ? d.selectedStages : [],
           quizQuestions: d.quizQuestions,
           quizItemsEnabled: d.quizItemsEnabled !== false,
-          quizTimeLimitSec: Number(d.quizTimeLimitSec) || 25,
+          quizTimeLimitSec: Number(d.quizTimeLimitSec) || 45,
           teacherMode: d.teacherMode,
           fillWithBots: Boolean(d.fillWithBots),
         });
@@ -491,7 +521,9 @@ export class ClassroomRoomClient {
       },
       (err) => {
         console.error('Room listener error:', err);
-        this.callbacks.onError('방 연결 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.');
+        this.callbacks.onError(
+          formatRoomFirestoreError(err, '방 연결 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.')
+        );
       }
     );
 
@@ -592,6 +624,18 @@ export class ClassroomRoomClient {
           }
         }
 
+        // Never lose our own member entry from a transient/cached snapshot so local controls never detach
+        const liveSelf = nextMap.get(this.clientId);
+        if (liveSelf) {
+          this.selfMemberBackup = liveSelf;
+        } else if (this.selfMemberBackup && !this.selfMemberBackup.kicked) {
+          nextMap.set(this.clientId, {
+            ...this.selfMemberBackup,
+            connected: true,
+            localSeenAtMs: now,
+          });
+        }
+
         this.membersMap = nextMap;
         const snapshot = this.buildSnapshot();
         if (snapshot) {
@@ -606,6 +650,10 @@ export class ClassroomRoomClient {
       },
       (err) => {
         console.error('Members listener error:', err);
+        const msg = formatRoomFirestoreError(err, '');
+        if (msg.includes('할당량')) {
+          this.callbacks.onError(msg);
+        }
       }
     );
   }
@@ -623,9 +671,19 @@ export class ClassroomRoomClient {
     appearance: CharacterAppearance,
     rawSettings: RoomMatchSettings
   ): Promise<void> {
+    const myOp = ++this.opSeq;
     try {
+      // Cleanly close any previously hosted room before creating a new one
+      if (this.activeRoomCode && this.isHost) {
+        const prevCode = this.activeRoomCode;
+        void updateDoc(doc(db, 'rooms', prevCode), {
+          status: 'closed',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       this.clearSubscriptions();
-      this.clientId = randomClientId();
+      const nextClientId = randomClientId();
+      this.clientId = nextClientId;
       const settings = sanitizeRoomSettings(rawSettings);
       const cleanApp = sanitizeAppearance(appearance);
       const cleanName = sanitizeDisplayName(nickname || '선생님').slice(0, 24);
@@ -634,20 +692,22 @@ export class ClassroomRoomClient {
 
       // Find an unused 6-char room code
       let roomCode = randomRoomCode();
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 6; i++) {
         const existing = await getDoc(doc(db, 'rooms', roomCode));
+        if (myOp !== this.opSeq) return;
         if (!existing.exists()) break;
         roomCode = randomRoomCode();
       }
+      if (myOp !== this.opSeq) return;
 
       const roomRef = doc(db, 'rooms', roomCode);
-      const memberRef = doc(db, 'rooms', roomCode, 'members', this.clientId);
+      const memberRef = doc(db, 'rooms', roomCode, 'members', nextClientId);
 
       // Atomic commit: room + host member together (matches existsAfter / getAfter rules)
       const batch = writeBatch(db);
       batch.set(roomRef, {
         roomCode,
-        hostClientId: this.clientId,
+        hostClientId: nextClientId,
         status: 'waiting',
         mode: settings.mode,
         roundCount: Math.trunc(settings.roundCount),
@@ -658,7 +718,7 @@ export class ClassroomRoomClient {
         playlist,
         quizQuestions: sanitizeQuizQuestions(settings.quizQuestions),
         quizItemsEnabled: settings.quizItemsEnabled !== false,
-        quizTimeLimitSec: Math.trunc(settings.quizTimeLimitSec || 25),
+        quizTimeLimitSec: Math.trunc(settings.quizTimeLimitSec || 45),
         teacherMode: settings.teacherMode,
         fillWithBots: Boolean(settings.fillWithBots),
         currentRoundIdx: 0,
@@ -672,7 +732,7 @@ export class ClassroomRoomClient {
       const hostInitTeamId =
         settings.mode === 'team_cumulative' && settings.teacherMode === 'player' ? 0 : -1;
       batch.set(memberRef, {
-        clientId: this.clientId,
+        clientId: nextClientId,
         roomCode,
         nickname: cleanName,
         role: 'teacher',
@@ -702,12 +762,14 @@ export class ClassroomRoomClient {
       });
 
       await batch.commit();
+      if (myOp !== this.opSeq) return;
 
+      this.clientId = nextClientId;
       this.activeRoomCode = roomCode;
       this.isHost = true;
       this.roomMeta = {
         roomCode,
-        hostClientId: this.clientId,
+        hostClientId: nextClientId,
         status: 'waiting',
         settings,
         playlist,
@@ -720,8 +782,8 @@ export class ClassroomRoomClient {
       this.lastRoundSeq = 0;
       this.lastAppliedResultId = '';
       const nowMs = Date.now();
-      this.membersMap.set(this.clientId, {
-        clientId: this.clientId,
+      const selfRecord: InternalMemberRecord = {
+        clientId: nextClientId,
         nickname: cleanName,
         role: 'teacher',
         appearance: cleanApp,
@@ -736,17 +798,22 @@ export class ClassroomRoomClient {
         kicked: false,
         serverUpdatedMs: 0,
         localSeenAtMs: nowMs,
-      });
+      };
+      this.selfMemberBackup = selfRecord;
+      this.membersMap.set(nextClientId, selfRecord);
 
       const initialSnap = this.buildSnapshot();
       if (initialSnap) {
-        this.callbacks.onJoined(this.clientId, initialSnap);
+        this.callbacks.onJoined(nextClientId, initialSnap);
       }
       this.attachRoomListeners(roomCode);
       this.startPresenceTimers();
     } catch (err) {
+      if (myOp !== this.opSeq) return;
       logRoomFirestoreError(err, OperationType.CREATE, 'rooms');
-      this.callbacks.onError('방 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.');
+      this.callbacks.onError(
+        formatRoomFirestoreError(err, '방 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.')
+      );
     }
   }
 
@@ -768,9 +835,13 @@ export class ClassroomRoomClient {
       return;
     }
 
+    const myOp = ++this.opSeq;
+    const nextClientId = randomClientId();
+
     try {
       const roomRef = doc(db, 'rooms', code);
       const snap = await getDoc(roomRef);
+      if (myOp !== this.opSeq) return;
       if (!snap.exists() || snap.data().status === 'closed') {
         this.callbacks.onError('방 코드를 찾을 수 없습니다. 교사가 방을 만든 뒤 안내한 코드를 입력해 주세요.');
         return;
@@ -781,8 +852,14 @@ export class ClassroomRoomClient {
         return;
       }
 
+      // Clean up any previous student membership in this browser tab before creating a new one
+      if (this.activeRoomCode && !this.isHost) {
+        const prevCode = this.activeRoomCode;
+        const prevCid = this.clientId;
+        void deleteDoc(doc(db, 'rooms', prevCode, 'members', prevCid)).catch(() => {});
+      }
       this.clearSubscriptions();
-      this.clientId = randomClientId();
+      this.clientId = nextClientId;
       const cleanApp = sanitizeAppearance(appearance);
       const cleanName = sanitizeDisplayName(nickname || '학생').slice(0, 24);
 
@@ -795,7 +872,7 @@ export class ClassroomRoomClient {
         selectedStages: Array.isArray(d.selectedStages) ? d.selectedStages : [],
         quizQuestions: d.quizQuestions,
         quizItemsEnabled: d.quizItemsEnabled !== false,
-        quizTimeLimitSec: Number(d.quizTimeLimitSec) || 25,
+        quizTimeLimitSec: Number(d.quizTimeLimitSec) || 45,
         teacherMode: d.teacherMode,
         fillWithBots: Boolean(d.fillWithBots),
       });
@@ -804,9 +881,9 @@ export class ClassroomRoomClient {
           ? Math.floor(Math.random() * settings.teamCount)
           : -1;
 
-      const memberRef = doc(db, 'rooms', code, 'members', this.clientId);
+      const memberRef = doc(db, 'rooms', code, 'members', nextClientId);
       await setDoc(memberRef, {
-        clientId: this.clientId,
+        clientId: nextClientId,
         roomCode: code,
         nickname: cleanName,
         role: 'student',
@@ -834,11 +911,16 @@ export class ClassroomRoomClient {
         joinedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      if (myOp !== this.opSeq) {
+        void deleteDoc(memberRef).catch(() => {});
+        return;
+      }
 
       const playlist = Array.isArray(d.playlist)
         ? (d.playlist.filter((id: unknown) => VALID_STAGE_IDS.includes(id as StageId)) as StageId[])
         : buildPlaylist(settings);
 
+      this.clientId = nextClientId;
       this.activeRoomCode = code;
       this.isHost = false;
       this.roomMeta = {
@@ -856,8 +938,8 @@ export class ClassroomRoomClient {
       this.lastRoundSeq = this.roomMeta.roundSeq;
       this.lastAppliedResultId = this.roomMeta.latestResultId;
       const nowMs = Date.now();
-      this.membersMap.set(this.clientId, {
-        clientId: this.clientId,
+      const selfRecord: InternalMemberRecord = {
+        clientId: nextClientId,
         nickname: cleanName,
         role: 'student',
         appearance: cleanApp,
@@ -872,24 +954,22 @@ export class ClassroomRoomClient {
         kicked: false,
         serverUpdatedMs: 0,
         localSeenAtMs: nowMs,
-      });
+      };
+      this.selfMemberBackup = selfRecord;
+      this.membersMap.set(nextClientId, selfRecord);
 
       const initialSnap = this.buildSnapshot();
       if (initialSnap) {
-        this.callbacks.onJoined(this.clientId, initialSnap);
+        this.callbacks.onJoined(nextClientId, initialSnap);
       }
       this.attachRoomListeners(code);
       this.startPresenceTimers();
     } catch (err) {
-      logRoomFirestoreError(err, OperationType.CREATE, `rooms/${code}/members/${this.clientId}`);
-      const errMsg = err instanceof Error ? err.message : String(err || '');
-      if (errMsg.includes('permission-denied') || errMsg.includes('Missing or insufficient permissions')) {
-        this.callbacks.onError('방 입장 권한이 거부되었습니다. 방이 이미 시작되었거나 닫혔는지 확인해 주세요.');
-      } else if (errMsg.includes('offline') || errMsg.includes('unavailable')) {
-        this.callbacks.onError('네트워크 연결이 원활하지 않습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.');
-      } else {
-        this.callbacks.onError('방 입장에 실패했습니다. 방 코드를 다시 확인해 주세요.');
-      }
+      if (myOp !== this.opSeq) return;
+      logRoomFirestoreError(err, OperationType.CREATE, `rooms/${code}/members/${nextClientId}`);
+      this.callbacks.onError(
+        formatRoomFirestoreError(err, '방 입장에 실패했습니다. 방 코드를 다시 확인해 주세요.')
+      );
     }
   }
 
@@ -914,6 +994,13 @@ export class ClassroomRoomClient {
     if (!this.activeRoomCode) return;
     const cleanName = sanitizeDisplayName(nickname).slice(0, 24);
     const cleanApp = sanitizeAppearance(appearance);
+    if (this.selfMemberBackup) {
+      this.selfMemberBackup = {
+        ...this.selfMemberBackup,
+        nickname: cleanName,
+        appearance: cleanApp,
+      };
+    }
     this.lastMemberWriteAtMs = Date.now();
     void updateDoc(doc(db, 'rooms', this.activeRoomCode, 'members', this.clientId), {
       nickname: cleanName,
@@ -944,7 +1031,7 @@ export class ClassroomRoomClient {
       playlist,
       quizQuestions: sanitizeQuizQuestions(settings.quizQuestions),
       quizItemsEnabled: settings.quizItemsEnabled !== false,
-      quizTimeLimitSec: Math.trunc(settings.quizTimeLimitSec || 25),
+      quizTimeLimitSec: Math.trunc(settings.quizTimeLimitSec || 45),
       teacherMode: settings.teacherMode,
       fillWithBots: settings.fillWithBots,
       updatedAt: serverTimestamp(),
@@ -1048,12 +1135,21 @@ export class ClassroomRoomClient {
 
   public kickMember(targetClientId: string): void {
     if (!this.activeRoomCode || !this.isHost || targetClientId === this.clientId) return;
-    void updateDoc(doc(db, 'rooms', this.activeRoomCode, 'members', targetClientId), {
+    const code = this.activeRoomCode;
+    const targetRef = doc(db, 'rooms', code, 'members', targetClientId);
+    void updateDoc(targetRef, {
       kicked: true,
       updatedAt: serverTimestamp(),
-    }).catch((err) => {
-      console.error('Kick member failed:', err);
-    });
+    })
+      .then(() => {
+        // Delete kicked doc shortly after so stale docs never eat member query slots
+        window.setTimeout(() => {
+          void deleteDoc(targetRef).catch(() => {});
+        }, 1800);
+      })
+      .catch((err) => {
+        console.error('Kick member failed:', err);
+      });
   }
 
   public kickDisconnectedMembers(): string[] {
@@ -1070,15 +1166,12 @@ export class ClassroomRoomClient {
           const chunk = disconnected.slice(i, i + 15);
           const batch = writeBatch(db);
           for (const m of chunk) {
-            batch.update(doc(db, 'rooms', code, 'members', m.clientId), {
-              kicked: true,
-              updatedAt: serverTimestamp(),
-            });
+            batch.delete(doc(db, 'rooms', code, 'members', m.clientId));
           }
           await batch.commit();
         }
       } catch (err) {
-        logRoomFirestoreError(err, OperationType.UPDATE, `rooms/${code}/members`);
+        logRoomFirestoreError(err, OperationType.DELETE, `rooms/${code}/members`);
       }
     })();
     return kickedIds;
@@ -1139,20 +1232,30 @@ export class ClassroomRoomClient {
         return chosen;
       };
 
-      const memberUpdates = allMembers.map((m) => {
-        const isActiveRunner = m.role === 'student' || settings.teacherMode === 'player';
-        let teamId = -1;
-        if (isActiveRunner && settings.mode === 'team_cumulative') {
-          if (m.teamId !== null && m.teamId >= 0 && m.teamId < settings.teamCount) {
-            teamId = m.teamId;
-          } else {
-            teamId = pickLeastPopulatedRandomTeam();
+      const memberUpdates = allMembers
+        .map((m) => {
+          const isActiveRunner = m.role === 'student' || settings.teacherMode === 'player';
+          let teamId = -1;
+          if (isActiveRunner && settings.mode === 'team_cumulative') {
+            if (m.teamId !== null && m.teamId >= 0 && m.teamId < settings.teamCount) {
+              teamId = m.teamId;
+            } else {
+              teamId = pickLeastPopulatedRandomTeam();
+            }
           }
-        }
-        return { clientId: m.clientId, teamId };
-      });
+          const currentTeam = m.teamId === null ? -1 : m.teamId;
+          const needsReset =
+            currentTeam !== teamId ||
+            m.finished ||
+            m.eliminated ||
+            m.roundScore !== 0 ||
+            m.cumulativeScore !== 0 ||
+            (m.finishTimeMs ?? 0) !== 0;
+          return { clientId: m.clientId, teamId, needsReset };
+        })
+        .filter((item) => item.needsReset);
 
-      // Chunk member updates (<= 15 per batch) to stay under Firestore 20-lookup rule limit
+      // Chunk member updates (<= 15 per batch) and skip no-op writes to save Firestore quota
       for (let i = 0; i < memberUpdates.length; i += 15) {
         const chunk = memberUpdates.slice(i, i + 15);
         const batch = writeBatch(db);
@@ -1182,7 +1285,9 @@ export class ClassroomRoomClient {
       });
     } catch (err) {
       logRoomFirestoreError(err, OperationType.UPDATE, `rooms/${code}`);
-      this.callbacks.onError('게임을 시작하지 못했습니다. 다시 시도해 주세요.');
+      this.callbacks.onError(
+        formatRoomFirestoreError(err, '게임을 시작하지 못했습니다. 다시 시도해 주세요.')
+      );
     }
   }
 
@@ -1201,7 +1306,9 @@ export class ClassroomRoomClient {
 
     try {
       const nextSeq = Math.min(9999, (this.roomMeta.roundSeq || 0) + 1);
-      const allMembers = Array.from(this.membersMap.values()).filter((m) => !m.kicked);
+      const allMembers = Array.from(this.membersMap.values()).filter(
+        (m) => !m.kicked && (m.finished || m.roundScore !== 0 || (m.finishTimeMs ?? 0) !== 0)
+      );
       for (let i = 0; i < allMembers.length; i += 15) {
         const chunk = allMembers.slice(i, i + 15);
         const batch = writeBatch(db);
@@ -1251,39 +1358,67 @@ export class ClassroomRoomClient {
     });
   }
 
+  private getPlayingMotionThrottleMs(): number {
+    const memberCount = this.membersMap.size;
+    if (memberCount <= 4) return 1200;
+    if (memberCount <= 10) return 2500;
+    if (memberCount <= 18) return 4500;
+    return 7000;
+  }
+
   public sendMotion(motion: Omit<RemoteRunnerMotion, 'clientId'>): void {
-    if (!this.activeRoomCode) return;
+    if (!this.activeRoomCode || !this.roomMeta) return;
+    const status = this.roomMeta.status;
+    if (status !== 'playing' && status !== 'waiting') return;
+    if (this.isHost && this.roomMeta.settings.teacherMode === 'spectator' && status === 'playing') {
+      return;
+    }
+    // In large classroom waiting lobbies, skip plaza motion writes completely to protect Firestore real-time quota
+    if (status === 'waiting' && this.membersMap.size > 8) {
+      return;
+    }
+
     const now = performance.now();
     const prev = this.lastSentMotion;
-    const stateChanged =
-      !prev ||
-      prev.finished !== motion.finished ||
-      prev.eliminated !== motion.eliminated ||
-      prev.roundScore !== motion.roundScore;
+
+    // Never re-send redundant motion after terminal finish/elimination state is already committed
+    if (
+      prev &&
+      ((prev.finished && motion.finished) || (prev.eliminated && motion.eliminated)) &&
+      prev.roundScore === motion.roundScore &&
+      prev.finishTimeMs === motion.finishTimeMs
+    ) {
+      return;
+    }
+
+    const criticalStateChanged =
+      !prev || prev.finished !== motion.finished || prev.eliminated !== motion.eliminated;
+    const scoreChanged = !prev || prev.roundScore !== motion.roundScore;
 
     if (this.motionWriteInFlight) {
-      if (stateChanged) {
+      if (criticalStateChanged || scoreChanged) {
         this.pendingCriticalMotion = { ...motion };
       }
       return;
     }
 
     const throttleMs =
-      this.roomMeta?.status === 'waiting'
-        ? MOTION_THROTTLE_WAITING_MS
-        : MOTION_THROTTLE_PLAYING_MS;
+      status === 'waiting' ? MOTION_THROTTLE_WAITING_MS : this.getPlayingMotionThrottleMs();
+    const elapsed = now - this.lastMotionSentAt;
 
-    if (!stateChanged && now - this.lastMotionSentAt < throttleMs) {
-      return;
-    }
-    if (
-      !stateChanged &&
-      prev &&
-      Math.hypot(motion.x - prev.x, motion.y - prev.y, motion.z - prev.z) < 0.35 &&
-      prev.diving === motion.diving &&
-      prev.grounded === motion.grounded
-    ) {
-      return;
+    if (!criticalStateChanged) {
+      if (scoreChanged) {
+        if (elapsed < SCORE_THROTTLE_MS) return;
+      } else {
+        if (elapsed < throttleMs) return;
+        const minMove = status === 'waiting' ? 3.0 : 1.8;
+        if (
+          prev &&
+          Math.hypot(motion.x - prev.x, motion.y - prev.y, motion.z - prev.z) < minMove
+        ) {
+          return;
+        }
+      }
     }
 
     this.lastMotionSentAt = now;
@@ -1333,7 +1468,7 @@ export class ClassroomRoomClient {
     const resultId = `r_${roundSeq}_${Math.trunc(summary.roundIndex)}`;
     this.lastAppliedResultId = resultId;
 
-    const participantsPayload = summary.participants.slice(0, 32).map((p) => ({
+    const participantsPayload = summary.participants.slice(0, MAX_ROOM_MEMBERS_QUERY).map((p) => ({
       id: p.id,
       name: sanitizeDisplayName(p.name).slice(0, 32),
       teamId: p.teamId !== null && p.teamId >= 0 ? Math.trunc(p.teamId) : -1,
@@ -1404,3 +1539,86 @@ export class ClassroomRoomClient {
     this.clearSubscriptions();
   }
 }
+
+export class ClassroomRoomClient {
+  private readonly impl: SupabaseRealtimeRoomClient | FirestoreClassroomRoomClient;
+
+  constructor(callbacks: RoomClientCallbacks) {
+    this.impl = isSupabaseRealtimeConfigured()
+      ? new SupabaseRealtimeRoomClient(callbacks)
+      : new FirestoreClassroomRoomClient(callbacks);
+  }
+
+  public connect(): void {
+    this.impl.connect();
+  }
+
+  public createRoom(
+    nickname: string,
+    appearance: CharacterAppearance,
+    settings: RoomMatchSettings
+  ): void {
+    this.impl.createRoom(nickname, appearance, settings);
+  }
+
+  public joinRoom(roomCode: string, nickname: string, appearance: CharacterAppearance): void {
+    this.impl.joinRoom(roomCode, nickname, appearance);
+  }
+
+  public leaveRoom(): void {
+    this.impl.leaveRoom();
+  }
+
+  public updateProfile(nickname: string, appearance: CharacterAppearance): void {
+    this.impl.updateProfile(nickname, appearance);
+  }
+
+  public updateSettings(rawSettings: RoomMatchSettings): void {
+    this.impl.updateSettings(rawSettings);
+  }
+
+  public shuffleTeams(): void {
+    this.impl.shuffleTeams();
+  }
+
+  public kickMember(targetClientId: string): void {
+    this.impl.kickMember(targetClientId);
+  }
+
+  public kickDisconnectedMembers(): string[] {
+    return this.impl.kickDisconnectedMembers();
+  }
+
+  public startGame(): void {
+    this.impl.startGame();
+  }
+
+  public nextRound(): void {
+    this.impl.nextRound();
+  }
+
+  public showPodium(): void {
+    this.impl.showPodium();
+  }
+
+  public returnWaiting(): void {
+    this.impl.returnWaiting();
+  }
+
+  public sendMotion(motion: Omit<RemoteRunnerMotion, 'clientId'>): void {
+    this.impl.sendMotion(motion);
+  }
+
+  public publishRoundResult(summary: RoundSummary): void {
+    this.impl.publishRoundResult(summary);
+  }
+
+  public notifyRoundFinished(roundIdx: number): void {
+    this.impl.notifyRoundFinished(roundIdx);
+  }
+
+  public dispose(): void {
+    this.impl.dispose();
+  }
+}
+
