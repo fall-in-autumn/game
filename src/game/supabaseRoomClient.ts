@@ -42,9 +42,28 @@ const VALID_REGULAR_STAGE_IDS: StageId[] = REGULAR_STAGES.map((s) => s.id);
 
 let cachedSupabaseClient: SupabaseClient | null = null;
 
+function normalizeSupabaseUrl(raw: string): string {
+  const cleaned = raw.trim().replace(/^["']|["']$/g, '').trim();
+  if (!cleaned) return '';
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.origin;
+    }
+  } catch {
+    if (/^[a-z0-9-]+\.supabase\.co(\/.*)?$/i.test(cleaned)) {
+      return `https://${cleaned.split('/')[0]}`;
+    }
+  }
+  return '';
+}
+
 function readSupabaseConfig(): { url: string; anonKey: string } {
-  const url = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
-  const anonKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  const url = normalizeSupabaseUrl(String(import.meta.env.VITE_SUPABASE_URL || ''));
+  const anonKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
   return { url, anonKey };
 }
 
@@ -578,7 +597,8 @@ export class SupabaseRealtimeRoomClient {
         this.presenceGraceTimers.set(key, timerId);
       });
 
-    channel.subscribe((status) => {
+    let initialSubscribed = false;
+    channel.subscribe((status, err) => {
       if (myOp !== this.opSeq) return;
       if (status === 'SUBSCRIBED') {
         void channel
@@ -589,10 +609,16 @@ export class SupabaseRealtimeRoomClient {
           })
           .catch(() => {});
         const snap = this.buildSnapshot();
-        if (snap) {
-          this.callbacks.onJoined(nextClientId, snap);
+        if (!initialSubscribed) {
+          initialSubscribed = true;
+          if (snap) {
+            this.callbacks.onJoined(nextClientId, snap);
+          }
+        } else if (snap) {
+          this.broadcastHostSnapshot();
         }
-      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+      } else if (!initialSubscribed && (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT')) {
+        console.error('Supabase Realtime host subscribe error:', status, err);
         this.cleanupChannel();
         this.callbacks.onError(
           'Supabase 실시간 서버 연결에 실패했습니다. 잠시 후 다시 시도해 주세요.'
@@ -747,7 +773,8 @@ export class SupabaseRealtimeRoomClient {
         this.callbacks.onMotions([motion]);
       });
 
-    channel.subscribe((status) => {
+    let initialSubscribed = false;
+    channel.subscribe((status, err) => {
       if (myOp !== this.opSeq) return;
       if (status === 'SUBSCRIBED') {
         void channel
@@ -757,27 +784,33 @@ export class SupabaseRealtimeRoomClient {
             joinedAt: Date.now(),
           })
           .catch(() => {});
-        sendJoinRequest();
-        let retries = 0;
-        this.joinRetryTimer = window.setInterval(() => {
-          if (this.joinedConfirmed || myOp !== this.opSeq) {
-            this.clearJoinTimers();
-            return;
-          }
-          retries += 1;
-          if (retries <= 5) {
-            sendJoinRequest();
-          }
-        }, 800);
-        this.joinTimeoutTimer = window.setTimeout(() => {
-          if (!this.joinedConfirmed && myOp === this.opSeq) {
-            this.cleanupChannel();
-            this.callbacks.onError(
-              '방 코드를 찾을 수 없습니다. 교사가 방을 만든 뒤 안내한 6자리 코드를 입력해 주세요.'
-            );
-          }
-        }, 4800);
-      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        if (!initialSubscribed) {
+          initialSubscribed = true;
+          sendJoinRequest();
+          let retries = 0;
+          this.joinRetryTimer = window.setInterval(() => {
+            if (this.joinedConfirmed || myOp !== this.opSeq) {
+              this.clearJoinTimers();
+              return;
+            }
+            retries += 1;
+            if (retries <= 5) {
+              sendJoinRequest();
+            }
+          }, 800);
+          this.joinTimeoutTimer = window.setTimeout(() => {
+            if (!this.joinedConfirmed && myOp === this.opSeq) {
+              this.cleanupChannel();
+              this.callbacks.onError(
+                '방 코드를 찾을 수 없습니다. 교사가 방을 만든 뒤 안내한 6자리 코드를 입력해 주세요.'
+              );
+            }
+          }, 4800);
+        } else if (!this.joinedConfirmed) {
+          sendJoinRequest();
+        }
+      } else if (!initialSubscribed && (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT')) {
+        console.error('Supabase Realtime student subscribe error:', status, err);
         this.cleanupChannel();
         this.callbacks.onError(
           '네트워크 연결이 불안정합니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.'
