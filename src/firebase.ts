@@ -347,11 +347,7 @@ export async function recordMatchOutcome(input: MatchOutcomeInput): Promise<User
   const nextCrowns = profile.crowns + (wonCrown ? 1 : 0);
   const nextTotalScore = profile.totalScore + safeEarned;
   const nextSoloWins =
-    profile.soloWins +
-    (wonCrown &&
-    (mode === 'solo_knockout' || mode === 'solo_cumulative' || mode === 'quiz_relay')
-      ? 1
-      : 0);
+    profile.soloWins + (wonCrown && mode !== 'team_cumulative' ? 1 : 0);
   const nextTeamWins = profile.teamWins + (wonCrown && mode === 'team_cumulative' ? 1 : 0);
   const nextMatchesPlayed = profile.matchesPlayed + 1;
   const nextRoundsQualified = profile.roundsQualified + Math.max(0, roundsQualifiedDelta);

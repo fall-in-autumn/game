@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { RefreshCw, Trophy, X } from 'lucide-react';
 import { fetchLeaderboard, fetchUserMatchHistory } from '../firebase';
-import { LeaderboardEntryDoc, MatchRecordDoc, UserProfileDoc } from '../game/types';
+import { getGameModeLabel, LeaderboardEntryDoc, MatchRecordDoc, UserProfileDoc } from '../game/types';
 
 type LeaderboardSort = 'crowns' | 'totalScore' | 'teamWins' | 'bestRaceMs';
 
@@ -285,12 +285,8 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
                           </span>
                           <span className="text-slate-300">
                             {m.mode === 'team_cumulative'
-                              ? `팀전 (${m.teamName})`
-                              : m.mode === 'quiz_relay'
-                              ? '퀴즈 릴레이'
-                              : m.mode === 'solo_cumulative'
-                              ? '개인 누적 점수전'
-                              : '개인 탈락전'}
+                              ? `팀 (${m.teamName})`
+                              : getGameModeLabel(m.mode)}
                           </span>
                           <span className="text-slate-500">·</span>
                           <span className="text-xs text-slate-400">

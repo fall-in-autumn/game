@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { LogOut, Music, Volume2, VolumeX } from 'lucide-react';
+import { LogOut } from 'lucide-react';
 import {
   auth,
   consumePendingRedirectLogin,
@@ -28,6 +28,7 @@ import {
   TEAMS,
   UserProfileDoc,
 } from './game/types';
+import { BgmVolumeControl } from './components/BgmVolumeControl';
 import { ClassroomPanel } from './components/ClassroomPanel';
 import { ControlsModal } from './components/ControlsModal';
 import { GameHud } from './components/GameHud';
@@ -174,6 +175,7 @@ export default function App() {
   >('none');
   const [muted, setMuted] = useState(false);
   const [bgmEnabled, setBgmEnabled] = useState(true);
+  const [bgmVolume, setBgmVolume] = useState<number>(() => soundEngine.getBgmVolume());
   const [lobbyPanelCollapsed, setLobbyPanelCollapsed] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [syncingResult, setSyncingResult] = useState(false);
@@ -491,12 +493,7 @@ export default function App() {
               totalScore: prev.totalScore + summary.playerCumulativeScore,
               soloWins:
                 prev.soloWins +
-                (summary.playerWonCrown &&
-                (summary.mode === 'solo_knockout' ||
-                  summary.mode === 'solo_cumulative' ||
-                  summary.mode === 'quiz_relay')
-                  ? 1
-                  : 0),
+                (summary.playerWonCrown && summary.mode !== 'team_cumulative' ? 1 : 0),
               teamWins: prev.teamWins + (summary.playerWonCrown && summary.mode === 'team_cumulative' ? 1 : 0),
               matchesPlayed: prev.matchesPlayed + 1,
               bestRaceMs:
@@ -748,8 +745,20 @@ export default function App() {
   const toggleBgm = () => {
     soundEngine.unlock();
     const next = !bgmEnabled;
-    setBgmEnabled(next);
     soundEngine.setBgmEnabled(next);
+    setBgmEnabled(soundEngine.isBgmEnabled());
+    setBgmVolume(soundEngine.getBgmVolume());
+  };
+
+  const handleBgmVolumeChange = (volume: number) => {
+    soundEngine.unlock();
+    if (muted && volume > 0) {
+      setMuted(false);
+      soundEngine.setMuted(false);
+    }
+    soundEngine.setBgmVolume(volume);
+    setBgmVolume(soundEngine.getBgmVolume());
+    setBgmEnabled(soundEngine.isBgmEnabled());
   };
 
   const updateLobbyJoy = (clientX: number, clientY: number) => {
@@ -853,29 +862,15 @@ export default function App() {
             >
               조작법
             </button>
-            <button
-              type="button"
-              onClick={toggleBgm}
-              title={bgmEnabled ? '배경음악 끄기' : '배경음악 켜기'}
-              aria-label={bgmEnabled ? '배경음악 끄기' : '배경음악 켜기'}
-              className={`flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
-                bgmEnabled && !muted
-                  ? 'text-amber-400 hover:text-amber-300'
-                  : 'text-slate-500 hover:text-slate-200'
-              }`}
-            >
-              <Music className="h-4 w-4" />
-              <span className="text-xs font-bold">BGM</span>
-            </button>
-            <button
-              type="button"
-              onClick={toggleMute}
-              title={muted ? '소리 켜기' : '음소거'}
-              aria-label={muted ? '소리 켜기' : '음소거'}
-              className="text-slate-400 transition-colors hover:text-white"
-            >
-              {muted ? <VolumeX className="h-4 w-4 text-rose-400" /> : <Volume2 className="h-4 w-4" />}
-            </button>
+            <div className="h-4 w-px bg-white/15 shrink-0" aria-hidden="true" />
+            <BgmVolumeControl
+              bgmEnabled={bgmEnabled}
+              bgmVolume={bgmVolume}
+              muted={muted}
+              onToggleBgm={toggleBgm}
+              onChangeBgmVolume={handleBgmVolumeChange}
+              onToggleMute={toggleMute}
+            />
           </nav>
 
           {/* Zone 3: Single Primary Account Action */}
@@ -930,17 +925,14 @@ export default function App() {
             <button type="button" onClick={() => setActiveModal('controls')}>
               조작법
             </button>
-            <button
-              type="button"
-              onClick={toggleBgm}
-              aria-label="배경음악 전환"
-              className={bgmEnabled && !muted ? 'text-amber-400' : 'text-slate-500'}
-            >
-              <Music className="h-3.5 w-3.5" />
-            </button>
-            <button type="button" onClick={toggleMute} aria-label="음소거 전환">
-              {muted ? <VolumeX className="h-3.5 w-3.5 text-rose-400" /> : <Volume2 className="h-3.5 w-3.5" />}
-            </button>
+            <BgmVolumeControl
+              bgmEnabled={bgmEnabled}
+              bgmVolume={bgmVolume}
+              muted={muted}
+              onToggleBgm={toggleBgm}
+              onChangeBgmVolume={handleBgmVolumeChange}
+              onToggleMute={toggleMute}
+            />
           </div>
         </div>
       )}
@@ -976,7 +968,9 @@ export default function App() {
               ? profile?.displayName || '선생님'
               : currentDisplayName
           }
+          currentAppearance={currentAppearance}
           user={user}
+          profile={profile}
           authReady={authReady}
           authLoading={authLoading}
           onSignIn={handleSignIn}
@@ -996,6 +990,7 @@ export default function App() {
           onKickDisconnected={handleKickDisconnected}
           onStartGame={() => roomClientRef.current?.startGame()}
           onOpenWardrobe={() => setActiveModal('wardrobe')}
+          onOpenHistory={() => setActiveModal('history')}
           onNavigatePortal={handleNavigatePortal}
           onClearError={() => setRoomError(null)}
           onClearAuthError={() => setAuthError(null)}
@@ -1084,8 +1079,10 @@ export default function App() {
           }
           onKickMember={handleKickMember}
           bgmEnabled={bgmEnabled}
+          bgmVolume={bgmVolume}
           muted={muted}
           onToggleBgm={toggleBgm}
+          onChangeBgmVolume={handleBgmVolumeChange}
           onToggleMute={toggleMute}
           onExitMatch={handleBackToLobby}
           onTouchMove={(x, z) => engineRef.current?.setTouchInput(x, z)}

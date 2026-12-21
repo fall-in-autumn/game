@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { BookOpenCheck, Check, RotateCcw, Save, X } from 'lucide-react';
 import { soundEngine } from '../game/audio';
@@ -25,12 +25,14 @@ export const QuizEditorModal: React.FC<QuizEditorModalProps> = ({
 }) => {
   const [draft, setDraft] = useState<QuizQuestion[]>(() => sanitizeQuizQuestions(questions));
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setDraft(sanitizeQuizQuestions(questions));
       setSelectedIdx(0);
     }
+    wasOpenRef.current = open;
   }, [open, questions]);
 
   if (!open) return null;
@@ -70,7 +72,10 @@ export const QuizEditorModal: React.FC<QuizEditorModalProps> = ({
   const saCount = QUIZ_TOTAL_COUNT - mcCount;
 
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4"
+      onKeyDown={(e) => e.stopPropagation()}
+    >
       <div className="hud-panel-strong flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-white/15 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-white/10 bg-slate-900/90 px-5 py-4">

@@ -158,7 +158,7 @@ service cloud.firestore {
         && data.uid == userId
         && data.uid == request.auth.uid
         && isValidId(data.uid)
-        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative', 'quiz_relay']
+        && data.mode is string && data.mode in ['race', 'survival', 'team_cumulative', 'final', 'quiz_relay', 'solo_knockout', 'solo_cumulative']
         && data.roundCount is int && data.roundCount in [1, 3, 5, 7]
         && data.placement is int && data.placement >= 1 && data.placement <= 20
         && isNonNegInt(data.earnedScore, 100000)
@@ -177,14 +177,15 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'roomCode', 'hostClientId', 'status', 'mode', 'roundCount',
           'teamCount', 'teamElimination', 'stagePickMode', 'selectedStages',
-          'playlist', 'quizQuestions', 'teacherMode', 'fillWithBots', 'currentRoundIdx',
+          'playlist', 'quizQuestions', 'quizItemsEnabled', 'quizTimeLimitSec',
+          'teacherMode', 'fillWithBots', 'currentRoundIdx',
           'matchSeed', 'roundSeq', 'latestResultId', 'createdAt', 'updatedAt'
         ])
         && data.roomCode == roomCode
         && isValidRoomCode(data.roomCode)
         && isValidClientId(data.hostClientId)
         && data.status is string && data.status in ['waiting', 'playing', 'round_result', 'podium', 'closed']
-        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative', 'quiz_relay']
+        && data.mode is string && data.mode in ['race', 'survival', 'team_cumulative', 'final', 'quiz_relay', 'solo_knockout', 'solo_cumulative']
         && data.roundCount is int && data.roundCount in [1, 3, 5, 7]
         && data.teamCount is int && data.teamCount >= 2 && data.teamCount <= 8
         && data.teamElimination is bool
@@ -192,6 +193,8 @@ service cloud.firestore {
         && isValidStageList(data.selectedStages)
         && isValidStageList(data.playlist)
         && (!('quizQuestions' in data) || isValidQuizQuestions(data.quizQuestions))
+        && (!('quizItemsEnabled' in data) || data.quizItemsEnabled is bool)
+        && (!('quizTimeLimitSec' in data) || (data.quizTimeLimitSec is int && data.quizTimeLimitSec >= 10 && data.quizTimeLimitSec <= 60))
         && data.teacherMode is string && data.teacherMode in ['spectator', 'player']
         && data.fillWithBots is bool
         && data.currentRoundIdx is int && data.currentRoundIdx >= 0 && data.currentRoundIdx <= 6
@@ -265,7 +268,7 @@ service cloud.firestore {
         && data.roundIndex is int && data.roundIndex >= 0 && data.roundIndex <= 6
         && data.totalRounds is int && data.totalRounds in [1, 3, 5, 7]
         && isValidStageId(data.stageId)
-        && data.mode is string && data.mode in ['solo_knockout', 'solo_cumulative', 'team_cumulative', 'quiz_relay']
+        && data.mode is string && data.mode in ['race', 'survival', 'team_cumulative', 'final', 'quiz_relay', 'solo_knockout', 'solo_cumulative']
         && data.isFinalRound is bool
         && data.winnerName is string && data.winnerName.size() >= 1 && data.winnerName.size() <= 32
         && data.winnerTeamId is int && data.winnerTeamId >= -1 && data.winnerTeamId <= 7
@@ -418,6 +421,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly([
             'mode', 'roundCount', 'teamCount', 'teamElimination',
             'stagePickMode', 'selectedStages', 'playlist', 'quizQuestions',
+            'quizItemsEnabled', 'quizTimeLimitSec',
             'teacherMode', 'fillWithBots', 'updatedAt'
           ])
           ||

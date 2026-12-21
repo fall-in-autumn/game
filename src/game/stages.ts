@@ -24,6 +24,7 @@ export interface PlatformCollider {
     timer: number;
   };
   slopeZ?: number; // height delta from +d/2 to -d/2
+  slopeX?: number; // height delta from -w/2 to +w/2
   mesh: THREE.Object3D;
 }
 
@@ -137,15 +138,49 @@ export interface PowerUpItem {
   mesh: THREE.Group;
 }
 
+export interface QuizWaitingPad {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  occupantId: string | null;
+  ringMesh: THREE.Mesh;
+  ringMat: THREE.MeshStandardMaterial;
+  coreMat: THREE.MeshStandardMaterial;
+}
+
+export interface QuizWaypoint {
+  x: number;
+  y: number;
+  z: number;
+  jump?: boolean;
+}
+
 export interface QuizGateSection {
   index: number; // 0..9
+  themeName: string;
+  waitCenterX: number;
+  waitY: number;
   waitCenterZ: number;
+  plazaHalfW: number;
+  plazaHalfD: number;
   startLineZ: number;
   startGateZ: number;
+  gateCenterX: number;
+  gateY: number;
   quizGateZ: number;
+  nextWaitCenterX: number;
+  nextWaitY: number;
   nextWaitCenterZ: number;
+  nextWaitingPads: QuizWaitingPad[];
+  waypoints: QuizWaypoint[];
   startBarrierMesh: THREE.Mesh;
   quizBarrierMesh: THREE.Mesh;
+}
+
+export interface StageBuildOptions {
+  quizItemsEnabled?: boolean;
 }
 
 export interface StageBuildResult {
@@ -507,7 +542,8 @@ function createPowerUpMesh(type: PowerUpType): THREE.Group {
 export function buildStage(
   stageId: StageId,
   mode: GameMode,
-  maxAnisotropy = 4
+  maxAnisotropy = 4,
+  options?: StageBuildOptions
 ): StageBuildResult {
   const group = new THREE.Group();
   const platforms: PlatformCollider[] = [];
@@ -608,6 +644,7 @@ export function buildStage(
       movingX?: { amp: number; speed: number; phase: number };
       railSides?: boolean;
       slopeZ?: number;
+      slopeX?: number;
     } = {}
   ) => {
     const yCenter = yTop - h / 2;
@@ -650,6 +687,11 @@ export function buildStage(
       const slopeAngle = Math.atan2(opts.slopeZ, d);
       container.rotation.x = slopeAngle;
     }
+    if (opts.slopeX) {
+      // Visual sideways slope tilt around Z axis (+slopeX rises toward +X)
+      const slopeAngleX = Math.atan2(opts.slopeX, w);
+      container.rotation.z = slopeAngleX;
+    }
 
     group.add(container);
     platforms.push({
@@ -669,6 +711,7 @@ export function buildStage(
       bounceVelocity: opts.bounceVelocity,
       movingX: opts.movingX,
       slopeZ: opts.slopeZ,
+      slopeX: opts.slopeX,
       mesh: container,
     });
   };
@@ -1395,9 +1438,9 @@ export function buildStage(
     });
 
     // Floating Golden Crown at peak (0, 6.7, 0)
-    // In Solo mode: grabbing it wins the round immediately!
+    // In Solo / Finals modes: grabbing it wins the round immediately!
     // In Team mode: acts as a massive +50 pt respawning Mega Crown Ring!
-    if (mode === 'solo_knockout') {
+    if (mode !== 'team_cumulative' && mode !== 'solo_cumulative') {
       const crownMesh = createCrownMesh();
       crownMesh.position.set(0, 6.8, 0);
       group.add(crownMesh);
@@ -1437,37 +1480,84 @@ export function buildStage(
     addPowerUp('jump', -4.2, 6.0, 0);
     addPowerUp('speed', 4.2, 6.0, 0);
   } else if (stageId === 'quiz_relay') {
-    // TalesRunner-style 10-Stage Quiz Relay Mega-Track
+    // Fall Guys-Inspired 10-Stage Sideways & Vertical Jump-Climb Quiz Relay Sky Course
+    // Features huge 36x22 waiting plazas with 20 individual glowing waiting pads per post-gate plaza!
     const SECTION_COUNT = 10;
-    const SECTION_LEN = 40;
-    finishZ = -SECTION_COUNT * SECTION_LEN - 1.5;
+    const SECTION_LEN = 54;
+    const PLAZA_W = 36;
+    const PLAZA_D = 22;
+    const PLAZA_HALF_W = PLAZA_W / 2;
+    const PLAZA_HALF_D = PLAZA_D / 2;
+
+    const quizItemsEnabled = options?.quizItemsEnabled !== false;
+    const addQuizItem = (type: PowerUpType, x: number, y: number, z: number) => {
+      if (!quizItemsEnabled) return;
+      addPowerUp(type, x, y, z);
+    };
+
+    // Wide sideways (±X) & vertical jump-climb (+Y) plaza coordinates (safely within [-600, 600])
+    const plazaNodes: { x: number; y: number }[] = [
+      { x: 0, y: 0 },      // Stage 1 Start
+      { x: 26, y: 3.6 },   // Stage 2 Wait (Lily Leapers Climb -> +26X, +3.6Y)
+      { x: -4, y: 6.4 },   // Stage 3 Wait (Slime Climb Switchback -> -30X, +2.8Y)
+      { x: 24, y: 11.2 },  // Stage 4 Wait (Wall Guys Block Climb -> +28X, +4.8Y)
+      { x: -16, y: 8.6 },  // Stage 5 Wait (Dizzy Heights Curve -> -40X)
+      { x: 18, y: 11.0 },  // Stage 6 Wait (See Saw Staircase -> +34X, +2.4Y)
+      { x: -14, y: 8.0 },  // Stage 7 Wait (Knight Fever Gauntlet -> -32X)
+      { x: 22, y: 12.2 },  // Stage 8 Wait (Skyline Stumble Climb -> +36X, +4.2Y)
+      { x: -12, y: 9.8 },  // Stage 9 Wait (Treetop Tumble 2-Tier -> -34X)
+      { x: 16, y: 12.2 },  // Stage 10 Wait (Whirlygig Spin Tower -> +28X, +2.4Y)
+      { x: 0, y: 16.0 },   // Grand Golden Finish Plaza (Fall Mountain Ascent -> +3.8Y)
+    ];
+
+    const themeNames = [
+      '릴리 리퍼즈 점프',
+      '슬라임 클라임 스위치백',
+      '월 가이즈 계단 등반',
+      '디지 하이츠 회전 원반',
+      '시소 캐니언 계단',
+      '나이트 피버 스윙 브리지',
+      '스카이라인 점프 타워',
+      '트리탑 텀블 2층 코스',
+      '윌리기가 회전 풍차',
+      '폴 마운틴 파이널 등반',
+    ];
+
+    const finalNode = plazaNodes[SECTION_COUNT];
+    finishZ = -SECTION_COUNT * SECTION_LEN + 2.5;
     killY = -12;
-    arenaCenter.set(0, 0, -200);
-    arenaRadius = 220;
+    arenaCenter.set(4, 6, -270);
+    arenaRadius = 300;
     skyTopHex = 0x38bdf8;
     skyFogHex = 0xe0f2fe;
-    introCamStart.set(16, 22, -48);
-    introCamEnd.set(0, 11, 14);
-    introCamLookAt.set(0, 2, -26);
+    introCamStart.set(34, 30, -56);
+    introCamEnd.set(0, 12, 18);
+    introCamLookAt.set(12, 3, -30);
 
-    addArenaBackdrop(group, -60, 1.0);
-    addArenaBackdrop(group, -200, 1.0);
-    addArenaBackdrop(group, -340, 1.0);
+    addArenaBackdrop(group, -80, 1.15);
+    addArenaBackdrop(group, -260, 1.2);
+    addArenaBackdrop(group, -440, 1.2);
 
-    // 20 side-by-side starting line spawn positions on the exact same starting Z line
+    // 20 wide side-by-side starting line spawn positions on Plaza 0 (36 x 22)
     for (let i = 0; i < 20; i++) {
       const col = i % 10;
       const row = Math.floor(i / 10);
-      spawnPoints.push(new THREE.Vector3((col - 4.5) * 1.85, 0.15, 0.8 + row * 1.6));
+      spawnPoints.push(
+        new THREE.Vector3(
+          plazaNodes[0].x + (col - 4.5) * 3.0,
+          plazaNodes[0].y + 0.15,
+          -5.2 + row * 2.2
+        )
+      );
     }
 
     const sectionAccentHexes = [
-      0x0ea5e9, 0x10b981, 0xf59e0b, 0x8b5cf6, 0xf43f5e,
-      0x06b6d4, 0xf97316, 0x6366f1, 0xec4899, 0xeab308,
+      0xec4899, 0x10b981, 0xf59e0b, 0x8b5cf6, 0x0ea5e9,
+      0xf43f5e, 0x06b6d4, 0x22c55e, 0xa855f7, 0xeab308,
     ];
     const sectionBannerColors = [
-      '#0369a1', '#047857', '#b45309', '#6d28d9', '#be123c',
-      '#0e7490', '#c2410c', '#4338ca', '#be185d', '#a16207',
+      '#be185d', '#047857', '#b45309', '#6d28d9', '#0369a1',
+      '#be123c', '#0e7490', '#15803d', '#7e22ce', '#a16207',
     ];
 
     const startLineMat = new THREE.MeshStandardMaterial({
@@ -1484,44 +1574,305 @@ export function buildStage(
     const waitFenceMat = new THREE.MeshStandardMaterial({
       color: 0x38bdf8,
       emissive: 0x0284c7,
-      emissiveIntensity: 0.2,
+      emissiveIntensity: 0.22,
       roughness: 0.35,
       metalness: 0.25,
     });
 
+    // Helper: 3D glowing directional arrow guiding sideways turns & upward climbs
+    const addDirectionArrow = (
+      ax: number,
+      ay: number,
+      az: number,
+      yawRad: number,
+      colorHex: number
+    ) => {
+      const arrowGroup = new THREE.Group();
+      arrowGroup.position.set(ax, ay + 1.9, az);
+      arrowGroup.rotation.y = yawRad;
+
+      const mat = new THREE.MeshStandardMaterial({
+        color: colorHex,
+        emissive: colorHex,
+        emissiveIntensity: 0.45,
+        roughness: 0.2,
+      });
+      const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.32, 1.5), mat);
+      shaft.position.z = 0.55;
+      const head = new THREE.Mesh(new THREE.ConeGeometry(0.68, 1.15, 4), mat);
+      head.rotation.x = -Math.PI / 2;
+      head.position.z = -0.6;
+      arrowGroup.add(shaft, head);
+      group.add(arrowGroup);
+    };
+
+    // Helper: decorative sky ring arch
+    const addSkyRingDecor = (rx: number, ry: number, rz: number, colorHex: number, radius = 10.5) => {
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(radius, 0.44, 10, 28, Math.PI),
+        new THREE.MeshStandardMaterial({
+          color: colorHex,
+          emissive: colorHex,
+          emissiveIntensity: 0.18,
+          roughness: 0.3,
+          metalness: 0.15,
+        })
+      );
+      ring.position.set(rx, ry, rz);
+      group.add(ring);
+    };
+
+    // Helper: giant circular Fall Guys Lily Leapers bouncy drum pad (adds bouncy box collider + round drum visual)
+    const addLilyDrum = (
+      id: string,
+      dx: number,
+      dyTop: number,
+      dz: number,
+      rad: number,
+      bounceVel: number,
+      colorHex: number
+    ) => {
+      const drumGroup = new THREE.Group();
+      drumGroup.position.set(dx, dyTop - 0.55, dz);
+
+      const outer = new THREE.Mesh(
+        new THREE.CylinderGeometry(rad, rad * 1.06, 1.1, 24),
+        new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.25, metalness: 0.1 })
+      );
+      outer.castShadow = true;
+      outer.receiveShadow = true;
+
+      const topRing = new THREE.Mesh(
+        new THREE.TorusGeometry(rad * 0.78, 0.22, 8, 24),
+        new THREE.MeshStandardMaterial({
+          color: 0xfef08a,
+          emissive: 0xfacc15,
+          emissiveIntensity: 0.35,
+          roughness: 0.2,
+        })
+      );
+      topRing.rotation.x = Math.PI / 2;
+      topRing.position.y = 0.56;
+
+      drumGroup.add(outer, topRing);
+      group.add(drumGroup);
+
+      platforms.push({
+        id,
+        x: dx,
+        y: dyTop - 0.55,
+        z: dz,
+        w: rad * 1.85,
+        h: 1.1,
+        d: rad * 1.85,
+        baseX: dx,
+        baseY: dyTop - 0.55,
+        baseZ: dz,
+        bouncy: true,
+        bounceVelocity: bounceVel,
+        mesh: drumGroup,
+      });
+    };
+
+    // Helper: create a rotating turntable disc at any (tx, tyTop, tz)
+    const addQuizTurntable = (
+      tx: number,
+      tyTop: number,
+      tz: number,
+      rad: number,
+      omega: number,
+      colorHex: number
+    ) => {
+      const discGroup = new THREE.Group();
+      discGroup.position.set(tx, tyTop - 0.5, tz);
+      const cyl = new THREE.Mesh(
+        new THREE.CylinderGeometry(rad, rad * 1.04, 1.0, 28),
+        new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.42, metalness: 0.1 })
+      );
+      cyl.receiveShadow = true;
+      cyl.castShadow = true;
+      discGroup.add(cyl);
+
+      const spokeMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.35 });
+      for (let k = 0; k < 4; k++) {
+        const spoke = new THREE.Mesh(new THREE.BoxGeometry(rad * 1.88, 0.08, 0.55), spokeMat);
+        spoke.position.y = 0.52;
+        spoke.rotation.y = (k * Math.PI) / 4;
+        discGroup.add(spoke);
+      }
+      group.add(discGroup);
+      turntables.push({
+        x: tx,
+        y: tyTop,
+        z: tz,
+        radius: rad,
+        h: 1.0,
+        omega,
+        angle: 0,
+        mesh: discGroup,
+      });
+    };
+
+    // Helper: create a tilting seesaw plank at any (sx, syTop, sz)
+    const addQuizSeesaw = (
+      sx: number,
+      syTop: number,
+      sz: number,
+      sw: number,
+      sd: number,
+      colorHex: number,
+      initAngle: number
+    ) => {
+      const pivotY = syTop - 0.5;
+      const pivotGroup = new THREE.Group();
+      pivotGroup.position.set(sx, pivotY, sz);
+      const plank = new THREE.Mesh(
+        new THREE.BoxGeometry(sw, 1.0, sd),
+        new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.46, metalness: 0.08 })
+      );
+      plank.castShadow = true;
+      plank.receiveShadow = true;
+      const centerLine = new THREE.Mesh(
+        new THREE.BoxGeometry(0.4, 1.06, sd + 0.05),
+        new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3 })
+      );
+      pivotGroup.add(plank, centerLine);
+      group.add(pivotGroup);
+
+      const fulcrum = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.5, 0.5, sd + 1.2, 12),
+        new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.6, roughness: 0.3 })
+      );
+      fulcrum.rotation.x = Math.PI / 2;
+      fulcrum.position.set(sx, pivotY - 0.75, sz);
+      group.add(fulcrum);
+
+      seesaws.push({
+        x: sx,
+        y: pivotY,
+        z: sz,
+        w: sw,
+        h: 1.0,
+        d: sd,
+        angle: initAngle,
+        angularVel: 0,
+        maxAngle: 0.36,
+        mesh: pivotGroup,
+      });
+    };
+
+    // Helper: build 20 individual glowing circular Waiting Pads on a Waiting Plaza (Stages 2..10)
+    const padBaseGeo = new THREE.CylinderGeometry(1.18, 1.32, 0.24, 20);
+    const padRingGeo = new THREE.TorusGeometry(1.22, 0.11, 8, 24);
+    const buildWaitingPadsForPlaza = (
+      centerX: number,
+      topY: number,
+      centerZ: number,
+      stageIdx: number
+    ): QuizWaitingPad[] => {
+      const pads: QuizWaitingPad[] = [];
+      for (let i = 0; i < 20; i++) {
+        const col = i % 10;
+        const row = Math.floor(i / 10);
+        const px = centerX + (col - 4.5) * 3.1;
+        const pz = centerZ + (row === 0 ? -2.2 : 3.6);
+
+        const coreMat = new THREE.MeshStandardMaterial({
+          color: 0x0f172a,
+          emissive: 0x0284c7,
+          emissiveIntensity: 0.25,
+          roughness: 0.35,
+          metalness: 0.2,
+        });
+        const baseMesh = new THREE.Mesh(padBaseGeo, coreMat);
+        baseMesh.position.set(px, topY + 0.12, pz);
+        baseMesh.receiveShadow = true;
+        group.add(baseMesh);
+
+        const ringMat = new THREE.MeshStandardMaterial({
+          color: 0x38bdf8,
+          emissive: 0x0ea5e9,
+          emissiveIntensity: 0.65,
+          roughness: 0.18,
+          metalness: 0.15,
+        });
+        const ringMesh = new THREE.Mesh(padRingGeo, ringMat);
+        ringMesh.rotation.x = Math.PI / 2;
+        ringMesh.position.set(px, topY + 0.26, pz);
+        group.add(ringMesh);
+
+        pads.push({
+          id: stageIdx * 100 + i + 1,
+          x: px,
+          y: topY,
+          z: pz,
+          radius: 1.45,
+          occupantId: null,
+          ringMesh,
+          ringMat,
+          coreMat,
+        });
+      }
+      return pads;
+    };
+
+    // Pre-create waiting pads arrays for Plazas 1..9 (indices 1..9)
+    const plazaWaitingPadsByPlazaIdx: QuizWaitingPad[][] = Array.from(
+      { length: SECTION_COUNT },
+      () => []
+    );
+
     for (let s = 0; s < SECTION_COUNT; s++) {
+      const curNode = plazaNodes[s];
+      const nextNode = plazaNodes[s + 1];
+      const wx = curNode.x;
+      const wy = curNode.y;
+      const nx = nextNode.x;
+      const ny = nextNode.y;
+      const midX = (wx + nx) * 0.5;
+      const midY = (wy + ny) * 0.5;
+
       const waitCenterZ = -s * SECTION_LEN;
-      const startLineZ = waitCenterZ - 2.6;
-      const startGateZ = waitCenterZ - 4.6;
-      const quizGateZ = waitCenterZ - 33.4;
+      const startLineZ = waitCenterZ - 7.8;
+      const startGateZ = waitCenterZ - 10.6;
+      const quizGateZ = waitCenterZ - 42.4;
       const nextWaitCenterZ = -(s + 1) * SECTION_LEN;
       const accentHex = sectionAccentHexes[s % sectionAccentHexes.length];
       const bannerBg = sectionBannerColors[s % sectionBannerColors.length];
+      const themeName = themeNames[s];
 
-      // Checkpoint on every waiting plaza so falling off respawns cleanly at this section's starting line
-      checkpoints.push({ z: waitCenterZ + 0.5, x: 0, y: 0.2 });
+      // Checkpoint on this section's spacious waiting plaza
+      checkpoints.push({ z: waitCenterZ - 3.5, x: wx, y: wy + 0.25 });
 
-      // 1. Waiting & Same-Starting-Line Plaza Deck (22 x 10)
-      addBoxPlatform(`quiz_wait_${s}`, 0, 0, waitCenterZ, 22, 2, 10, 0xf8fafc, {
+      // 1. HUGE Spacious Waiting & Same-Starting-Line Plaza Deck (36 x 22) at (wx, wy, waitCenterZ)
+      addBoxPlatform(`quiz_wait_${s}`, wx, wy, waitCenterZ, PLAZA_W, 2, PLAZA_D, 0xf8fafc, {
         tex: gridTex,
-        repeat: [5, 2],
+        repeat: [9, 5],
         railSides: true,
       });
 
-      // Painted Starting Line Strip across the waiting deck
-      const startStrip = new THREE.Mesh(new THREE.BoxGeometry(20.6, 0.08, 0.75), startLineMat);
-      startStrip.position.set(0, 0.04, startLineZ);
+      // Build 20 individual Waiting Pads on Stages 2..10 waiting plazas!
+      if (s > 0) {
+        plazaWaitingPadsByPlazaIdx[s] = buildWaitingPadsForPlaza(wx, wy, waitCenterZ, s);
+      }
+
+      // Painted Starting Line Strip
+      const startStrip = new THREE.Mesh(
+        new THREE.BoxGeometry(PLAZA_W - 1.8, 0.08, 0.85),
+        startLineMat
+      );
+      startStrip.position.set(wx, wy + 0.04, startLineZ);
       group.add(startStrip);
 
       // Waiting Plaza Corner Glow Bollards
-      for (const sx of [-10.4, 10.4]) {
-        const bollard = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 2.2, 10), waitFenceMat);
-        bollard.position.set(sx, 1.1, startGateZ);
+      for (const sx of [-(PLAZA_HALF_W - 0.8), PLAZA_HALF_W - 0.8]) {
+        const bollard = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.42, 2.5, 10), waitFenceMat);
+        bollard.position.set(wx + sx, wy + 1.25, startGateZ);
         bollard.castShadow = true;
         group.add(bollard);
       }
 
-      // Starting Gate Energy Barrier (holds all runners behind the exact same starting line during countdown & waiting)
+      // Starting Gate Energy Barrier across the entire 36m plaza front!
       const startBarrierMat = new THREE.MeshStandardMaterial({
         color: 0x22d3ee,
         emissive: 0x06b6d4,
@@ -1531,109 +1882,321 @@ export function buildStage(
         roughness: 0.15,
         side: THREE.DoubleSide,
       });
-      const startBarrierMesh = new THREE.Mesh(new THREE.BoxGeometry(20.4, 3.6, 0.35), startBarrierMat);
-      startBarrierMesh.position.set(0, 1.8, startGateZ);
+      const startBarrierMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(PLAZA_W - 1.6, 3.8, 0.35),
+        startBarrierMat
+      );
+      startBarrierMesh.position.set(wx, wy + 1.9, startGateZ);
       group.add(startBarrierMesh);
 
       // Overhead Waiting Space Sign for Stages 2..10
       if (s > 0) {
         const waitSignTex = createQuizBannerTexture(
-          `STAGE ${s + 1} 대기 공간`,
-          '모두 같은 출발선에서 출발!',
+          `STAGE ${s + 1} 대기 광장 · 발판 탑승 필수!`,
+          `${themeName} · 빈 발판 위에서 동시 출발 대기 (미탑승 시 -30점)`,
           '#0f172a',
           '#38bdf8'
         );
         const waitSign = new THREE.Mesh(
-          new THREE.BoxGeometry(10.5, 2.1, 0.45),
+          new THREE.BoxGeometry(16.5, 2.6, 0.5),
           new THREE.MeshStandardMaterial({ map: waitSignTex, roughness: 0.35 })
         );
-        waitSign.position.set(0, 5.4, waitCenterZ - 4.4);
+        waitSign.position.set(wx, wy + 6.4, waitCenterZ - 9.8);
         group.add(waitSign);
       }
 
-      // 2. Obstacle Sprint Corridor (from waitCenterZ - 5 to waitCenterZ - 35, length 30)
-      const corridorCenterZ = waitCenterZ - 20;
-      const variant = s % 5;
+      // Wide Quiz Gate Approach Apron bridging smoothly into the next Waiting Plaza!
+      // Spans Z from quizGateZ - 2.0 to quizGateZ + 5.6 (connects directly to nextWaitCenterZ + 11.0!)
+      addBoxPlatform(`quiz_gate_apron_${s}`, nx, ny, quizGateZ + 1.8, 20, 2, 7.6, 0xf8fafc, {
+        tex: gridTex,
+        repeat: [5, 2],
+        railSides: true,
+      });
 
-      if (variant === 0) {
-        // Variant A: Speed Belt Sprint + Twin Pinball Bumpers
-        addBoxPlatform(`quiz_cor_${s}`, 0, 0, corridorCenterZ, 16, 2, 30, 0xf8fafc, {
+      const waypoints: QuizWaypoint[] = [];
+
+      // 2. 10 Fall Guys-Inspired Sideways (±X) & Upward Jump-Climb (+Y) Courses!
+      if (s === 0) {
+        // STAGE 1: Lily Leapers Climb (wx=0, y=0 -> nx=26, y=3.6)
+        // Sideways-right + upward bounce drum climb with safe stepped alternate pads!
+        addBoxPlatform('q0_entry', 1.5, wy, waitCenterZ - 14.5, 16, 2, 7.8, 0xf8fafc, {
           tex: gridTex,
-          repeat: [4, 7],
-          railSides: true,
+          repeat: [4, 2],
         });
-        addBoxPlatform(`quiz_boost_${s}`, 0, 0.08, waitCenterZ - 14, 5.6, 0.18, 12, 0x0ea5e9, {
-          tex: boostTex,
-          repeat: [1, 3],
-          conveyorZ: -7.5,
+        addDirectionArrow(5.0, wy, waitCenterZ - 15.2, -Math.PI * 0.38, 0xec4899);
+
+        // First Lily Leapers bounce drum + safe step-up block
+        addLilyDrum('q0_lily1', 8.5, wy + 0.35, waitCenterZ - 19.2, 3.6, 16.4, 0xec4899);
+        addBoxPlatform('q0_step1', 6.5, wy + 1.2, waitCenterZ - 22.8, 6.8, 1.6, 6.2, 0x38bdf8);
+
+        // Mid Elevated Sky Terrace (y = +1.9m)
+        addBoxPlatform('q0_mid', 14.0, wy + 1.9, waitCenterZ - 24.5, 11.5, 2, 9.0, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [3, 2],
         });
-        for (const [bx, bz] of [
-          [-3.8, waitCenterZ - 22],
-          [3.8, waitCenterZ - 22],
-          [0, waitCenterZ - 27],
+        const bm0 = createBumperMesh(1.3, 2.2, 0xec4899);
+        bm0.position.set(14.0, wy + 1.9, waitCenterZ - 24.5);
+        group.add(bm0);
+        bumpers.push({ x: 14.0, y: wy + 1.9, z: waitCenterZ - 24.5, radius: 1.35, height: 2.2, impulse: 13, pulseTimer: 0, mesh: bm0 });
+        addDirectionArrow(17.2, wy + 1.9, waitCenterZ - 25.5, -Math.PI * 0.35, 0x22c55e);
+
+        // Second Lily Leapers bounce drum + safe step-up block up to y = 3.6
+        addLilyDrum('q0_lily2', 20.5, wy + 2.15, waitCenterZ - 29.0, 3.6, 16.4, 0x22c55e);
+        addBoxPlatform('q0_step2', 19.2, wy + 2.85, waitCenterZ - 32.5, 6.8, 1.6, 6.2, 0xf59e0b);
+
+        // Upper Approach Deck (y = 3.6)
+        addBoxPlatform('q0_top', 25.5, ny, waitCenterZ - 34.5, 13.5, 2, 8.2, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [3, 2],
+        });
+        addSkyRingDecor(14.0, wy + 1.9, waitCenterZ - 24.5, accentHex, 10.2);
+        addQuizItem('jump', 2.0, wy + 1.35, waitCenterZ - 14.5);
+        addQuizItem('speed', 14.0, wy + 3.25, waitCenterZ - 21.5);
+        addQuizItem('star', 25.5, ny + 1.35, waitCenterZ - 34.5);
+        waypoints.push(
+          { x: 3.0, y: wy, z: waitCenterZ - 15.0 },
+          { x: 6.5, y: wy + 1.2, z: waitCenterZ - 22.8, jump: true },
+          { x: 14.0, y: wy + 1.9, z: waitCenterZ - 24.5, jump: true },
+          { x: 19.2, y: wy + 2.85, z: waitCenterZ - 32.5, jump: true },
+          { x: 25.5, y: ny, z: waitCenterZ - 34.5, jump: true },
+          { x: nx, y: ny, z: quizGateZ }
+        );
+      } else if (s === 1) {
+        // STAGE 2: Slime Climb Switchback (wx=26, y=3.6 -> nx=-4, y=6.4)
+        // Iconic Fall Guys sideways S-switchback: climb RIGHT (+X), hairpin turn, climb FAR LEFT (-X)!
+        addBoxPlatform('q1_entry', 26, wy, waitCenterZ - 14.2, 16, 2, 7.2, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 2],
+        });
+        addDirectionArrow(28.5, wy, waitCenterZ - 15.0, -Math.PI / 2, 0x10b981);
+
+        // Lower Sideways Uphill Ramp going RIGHT (+X): x = 25..41, y = 3.6 -> 5.0
+        addBoxPlatform('q1_ramp_r', 33.0, wy + 0.7, waitCenterZ - 16.5, 16.5, 1.8, 7.6, 0x10b981, {
+          slopeX: 1.4,
+        });
+        for (const [bx, by, bz] of [
+          [31.0, wy + 0.6, waitCenterZ - 15.5],
+          [35.5, wy + 1.0, waitCenterZ - 17.6],
         ]) {
-          const bm = createBumperMesh(1.3, 2.3, accentHex);
-          bm.position.set(bx, 0, bz);
+          const bm = createBumperMesh(1.15, 2.1, 0xf43f5e);
+          bm.position.set(bx, by, bz);
           group.add(bm);
-          bumpers.push({ x: bx, y: 0, z: bz, radius: 1.35, height: 2.3, impulse: 13.5, pulseTimer: 0, mesh: bm });
+          bumpers.push({ x: bx, y: by, z: bz, radius: 1.2, height: 2.1, impulse: 12.5, pulseTimer: 0, mesh: bm });
         }
-        addPowerUp('speed', 0, 1.35, waitCenterZ - 11);
-      } else if (variant === 1) {
-        // Variant B: Rotating Sweeper Bar + Side Bumpers + Bonus Star
-        addBoxPlatform(`quiz_cor_${s}`, 0, 0, corridorCenterZ, 16, 2, 30, 0xf8fafc, {
+
+        // Hairpin Turn Terrace at Right Peak (x = 40, y = 5.0)
+        addBoxPlatform('q1_turn', 39.5, wy + 1.4, waitCenterZ - 22.8, 11.5, 2, 11.0, 0xfef3c7, {
           tex: gridTex,
-          repeat: [4, 7],
-          railSides: true,
+          repeat: [3, 3],
         });
-        const swMesh = createSweeperMesh(7.2, true, 0.38, 0xf43f5e);
-        swMesh.position.set(0, 0.72, waitCenterZ - 19);
-        group.add(swMesh);
+        addDirectionArrow(37.5, wy + 1.4, waitCenterZ - 25.0, Math.PI / 2, 0xf59e0b);
+
+        // Giant Upper Sideways Uphill Ramp going FAR LEFT (-X): x = 35..1, y = 5.0 -> 6.4!
+        addBoxPlatform('q1_ramp_l', 18.0, wy + 2.1, waitCenterZ - 26.8, 34.5, 1.8, 8.2, 0x0ea5e9, {
+          slopeX: -1.4,
+        });
+        const swS2 = createSweeperMesh(5.8, true, 0.36, 0xf43f5e);
+        swS2.position.set(18.0, wy + 2.85, waitCenterZ - 26.8);
+        group.add(swS2);
         sweepers.push({
-          x: 0,
-          y: 0.72,
-          z: waitCenterZ - 19,
-          length: 7.2,
+          x: 18.0,
+          y: wy + 2.85,
+          z: waitCenterZ - 26.8,
+          length: 5.8,
+          doubleSided: true,
+          beamRadius: 0.38,
+          angle: 0,
+          omega: 1.65,
+          accel: 0,
+          maxOmega: 1.75,
+          knockback: 12.5,
+          mesh: swS2,
+        });
+
+        // Left Summit Turn Platform -> Quiz Gate 2 (-4, 6.4)
+        addBoxPlatform('q1_summit', -2.0, ny, waitCenterZ - 32.5, 14.5, 2, 11.5, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 3],
+        });
+        addDirectionArrow(-3.0, ny, waitCenterZ - 33.5, 0, 0x10b981);
+        addSkyRingDecor(18.0, wy + 2.1, waitCenterZ - 26.8, accentHex, 10.5);
+        addQuizItem('speed', 39.5, wy + 2.75, waitCenterZ - 22.8);
+        addQuizItem('shield', 18.0, wy + 3.45, waitCenterZ - 26.8);
+        waypoints.push(
+          { x: 33.0, y: wy + 0.7, z: waitCenterZ - 16.5 },
+          { x: 39.5, y: wy + 1.4, z: waitCenterZ - 22.8 },
+          { x: 18.0, y: wy + 2.1, z: waitCenterZ - 26.8 },
+          { x: -2.0, y: ny, z: waitCenterZ - 32.5 },
+          { x: nx, y: ny, z: quizGateZ }
+        );
+      } else if (s === 2) {
+        // STAGE 3: Wall Guys Block Climb (wx=-4, y=6.4 -> nx=24, y=11.2)
+        // Jump UP 4 huge colorful stepped blocks (+1.2m each, total +4.8m climb!) while zig-zagging sideways!
+        addBoxPlatform('q2_entry', -3.0, wy, waitCenterZ - 13.8, 16, 2, 6.5, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 2],
+        });
+        addDirectionArrow(-1.5, wy, waitCenterZ - 15.0, -Math.PI * 0.35, 0xf59e0b);
+
+        // Block 1 (+1.2m -> y=7.6)
+        addBoxPlatform('q2_blk1', 1.5, wy + 1.2, waitCenterZ - 18.8, 12.0, 2.2, 8.2, 0xf59e0b);
+        // Optional bouncy shortcut pad on Block 1!
+        addLilyDrum('q2_shortcut', 5.2, wy + 1.55, waitCenterZ - 18.8, 2.4, 16.0, 0xf43f5e);
+
+        // Block 2 (+1.2m -> y=8.8)
+        addBoxPlatform('q2_blk2', 9.0, wy + 2.4, waitCenterZ - 23.8, 12.0, 2.2, 8.2, 0x38bdf8);
+        addDirectionArrow(11.5, wy + 2.4, waitCenterZ - 24.5, -Math.PI * 0.35, 0x38bdf8);
+
+        // Block 3 (+1.2m -> y=10.0)
+        addBoxPlatform('q2_blk3', 16.5, wy + 3.6, waitCenterZ - 29.0, 12.0, 2.2, 8.2, 0x10b981);
+
+        // Block 4 Summit (+1.2m -> y=11.2)
+        addBoxPlatform('q2_blk4', 23.5, ny, waitCenterZ - 34.4, 13.5, 2.2, 8.4, 0x8b5cf6);
+
+        addSkyRingDecor(12.5, wy + 3.0, waitCenterZ - 26.5, accentHex, 10.8);
+        addQuizItem('jump', -3.0, wy + 1.35, waitCenterZ - 13.8);
+        addQuizItem('star', 9.0, wy + 3.75, waitCenterZ - 23.8);
+        addQuizItem('speed', 16.5, wy + 4.95, waitCenterZ - 29.0);
+        waypoints.push(
+          { x: 1.5, y: wy + 1.2, z: waitCenterZ - 18.8, jump: true },
+          { x: 9.0, y: wy + 2.4, z: waitCenterZ - 23.8, jump: true },
+          { x: 16.5, y: wy + 3.6, z: waitCenterZ - 29.0, jump: true },
+          { x: 23.5, y: ny, z: waitCenterZ - 34.4, jump: true },
+          { x: nx, y: ny, z: quizGateZ }
+        );
+      } else if (s === 3) {
+        // STAGE 4: Dizzy Heights Curve (wx=24, y=11.2 -> nx=-16, y=8.6)
+        // Sweeping 40m SIDEWAYS LEFT arc of 4 giant counter-rotating turntables!
+        addBoxPlatform('q3_entry', 21.5, wy, waitCenterZ - 14.0, 14, 2, 6.8, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [3, 2],
+        });
+        addDirectionArrow(19.0, wy, waitCenterZ - 15.2, Math.PI * 0.42, 0x8b5cf6);
+
+        addQuizTurntable(13.5, wy - 0.6, waitCenterZ - 19.2, 7.6, 1.15, 0x10b981);
+        addQuizTurntable(2.5, wy - 1.3, waitCenterZ - 23.5, 7.8, -1.25, 0x0ea5e9);
+        const swS4 = createSweeperMesh(6.4, true, 0.36, 0xf43f5e);
+        swS4.position.set(2.5, wy - 0.55, waitCenterZ - 23.5);
+        group.add(swS4);
+        sweepers.push({
+          x: 2.5,
+          y: wy - 0.55,
+          z: waitCenterZ - 23.5,
+          length: 6.4,
+          doubleSided: true,
+          beamRadius: 0.38,
+          angle: 0.4,
+          omega: 1.75,
+          accel: 0,
+          maxOmega: 1.9,
+          knockback: 12.5,
+          mesh: swS4,
+        });
+        addQuizTurntable(-8.5, wy - 1.95, waitCenterZ - 28.0, 7.8, 1.25, 0x8b5cf6);
+        addQuizTurntable(-16.0, ny, waitCenterZ - 34.2, 7.5, -1.15, 0xf59e0b);
+
+        addSkyRingDecor(2.5, wy - 1.2, waitCenterZ - 23.5, accentHex, 10.6);
+        addQuizItem('shield', 13.5, wy + 0.75, waitCenterZ - 19.2);
+        addQuizItem('shockwave', -8.5, wy - 0.6, waitCenterZ - 28.0);
+        waypoints.push(
+          { x: 13.5, y: wy - 0.6, z: waitCenterZ - 19.2 },
+          { x: 2.5, y: wy - 1.3, z: waitCenterZ - 23.5 },
+          { x: -8.5, y: wy - 1.95, z: waitCenterZ - 28.0 },
+          { x: -16.0, y: ny, z: waitCenterZ - 34.2 },
+          { x: nx, y: ny, z: quizGateZ }
+        );
+      } else if (s === 4) {
+        // STAGE 5: See Saw Staircase (wx=-16, y=8.6 -> nx=18, y=11.0)
+        // Wide dynamic seesaws stepping SIDEWAYS RIGHT (+34m) & UPWARD (+2.4m)!
+        addBoxPlatform('q4_entry', -13.5, wy, waitCenterZ - 14.0, 14, 2, 6.8, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [3, 2],
+        });
+        addDirectionArrow(-10.0, wy, waitCenterZ - 15.2, -Math.PI * 0.42, 0x0ea5e9);
+
+        addQuizSeesaw(-5.5, wy + 0.6, waitCenterZ - 19.5, 13.0, 7.8, 0xfb923c, 0.08);
+        // Safe center rest island between seesaws
+        addBoxPlatform('q4_mid', 3.5, wy + 1.2, waitCenterZ - 24.5, 9.5, 2, 7.8, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [2, 2],
+        });
+        addQuizSeesaw(11.5, wy + 1.8, waitCenterZ - 29.5, 13.0, 7.8, 0x38bdf8, -0.08);
+        addQuizSeesaw(18.0, ny, waitCenterZ - 35.2, 13.5, 7.4, 0xf59e0b, 0.06);
+
+        addSkyRingDecor(3.5, wy + 1.2, waitCenterZ - 24.5, accentHex, 10.5);
+        addQuizItem('jump', -5.5, wy + 2.0, waitCenterZ - 19.5);
+        addQuizItem('star', 3.5, wy + 2.55, waitCenterZ - 24.5);
+        addQuizItem('shield', 11.5, wy + 3.2, waitCenterZ - 29.5);
+        waypoints.push(
+          { x: -5.5, y: wy + 0.6, z: waitCenterZ - 19.5, jump: true },
+          { x: 3.5, y: wy + 1.2, z: waitCenterZ - 24.5, jump: true },
+          { x: 11.5, y: wy + 1.8, z: waitCenterZ - 29.5, jump: true },
+          { x: 18.0, y: ny, z: waitCenterZ - 35.2, jump: true },
+          { x: nx, y: ny, z: quizGateZ }
+        );
+      } else if (s === 5) {
+        // STAGE 6: Knight Fever Swing Bridge Gauntlet (wx=18, y=11.0 -> nx=-14, y=8.0)
+        // Sideways-left castle bridge gauntlet with giant pendulums + elevated jump-over ledge!
+        addBoxPlatform('q5_entry', 16.5, wy, waitCenterZ - 14.0, 14, 2, 6.8, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [3, 2],
+        });
+        addDirectionArrow(14.0, wy, waitCenterZ - 15.0, Math.PI * 0.44, 0xf43f5e);
+
+        // Angled bridge going LEFT: x = 16 -> 2, y = 11.0 -> 9.6
+        addBoxPlatform('q5_leg1', 9.0, wy - 0.7, waitCenterZ - 19.2, 18.0, 2, 8.4, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 2],
+          slopeX: 1.4,
+        });
+
+        // Central Knight Turntable Hub (x = -1, y = 9.4) with spinning blade + raised side jump ledge
+        addQuizTurntable(-1.0, wy - 1.6, waitCenterZ - 25.5, 8.6, 0.75, 0xf43f5e);
+        const swKnight = createSweeperMesh(7.6, true, 0.38, 0xfacc15);
+        swKnight.position.set(-1.0, wy - 0.85, waitCenterZ - 25.5);
+        group.add(swKnight);
+        sweepers.push({
+          x: -1.0,
+          y: wy - 0.85,
+          z: waitCenterZ - 25.5,
+          length: 7.6,
           doubleSided: true,
           beamRadius: 0.4,
-          angle: s * 0.6,
-          omega: s % 2 === 0 ? 1.85 : -1.85,
+          angle: 0,
+          omega: -1.8,
           accel: 0,
           maxOmega: 2.0,
-          knockback: 13,
-          mesh: swMesh,
+          knockback: 13.5,
+          mesh: swKnight,
         });
-        addPowerUp('jump', -4.2, 1.35, waitCenterZ - 12);
-        addPowerUp('star', 4.2, 1.35, waitCenterZ - 26);
-      } else if (variant === 2) {
-        // Variant C: Twin Swinging Pendulums + Shield
-        addBoxPlatform(`quiz_cor_${s}`, 0, 0, corridorCenterZ, 16, 2, 30, 0xf8fafc, {
+
+        // Second sideways leg going LEFT -> Quiz Gate 6 (-14, 8.0)
+        addBoxPlatform('q5_leg2', -10.5, ny + 0.6, waitCenterZ - 32.5, 16.5, 2, 9.2, 0xf8fafc, {
           tex: gridTex,
-          repeat: [4, 7],
-          railSides: true,
+          repeat: [4, 2],
+          slopeX: 1.2,
         });
-        const pConfigs: [number, number][] = [
-          [waitCenterZ - 15, 0],
-          [waitCenterZ - 25, Math.PI],
+
+        // Giant Medieval Swinging Pendulums over both bridges!
+        const pSpecs6: [number, number, number, number][] = [
+          [9.0, wy - 0.7, waitCenterZ - 19.2, 0],
+          [-10.5, ny + 0.6, waitCenterZ - 32.5, Math.PI * 0.85],
         ];
-        pConfigs.forEach(([pz, phase]) => {
-          const gantry = createArchway(15.5, 10.2, 0x64748b, false, maxAnisotropy);
-          gantry.position.set(0, 0, pz);
+        pSpecs6.forEach(([px, py, pz, phase]) => {
+          const gantry = createArchway(12.5, 10.2, 0x64748b, false, maxAnisotropy);
+          gantry.position.set(px, py, pz);
           group.add(gantry);
 
           const pG = new THREE.Group();
-          pG.position.set(0, 10.2, pz);
+          pG.position.set(px, py + 10.2, pz);
           const rope = new THREE.Mesh(
-            new THREE.CylinderGeometry(0.13, 0.13, 8.2, 8),
+            new THREE.CylinderGeometry(0.14, 0.14, 8.2, 8),
             new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.6, roughness: 0.35 })
           );
           rope.position.y = -4.1;
           const ball = new THREE.Mesh(
             new THREE.SphereGeometry(1.45, 18, 14),
-            new THREE.MeshStandardMaterial({
-              color: accentHex,
-              roughness: 0.28,
-              metalness: 0.18,
-            })
+            new THREE.MeshStandardMaterial({ color: 0xf43f5e, roughness: 0.28, metalness: 0.22 })
           );
           ball.position.y = -8.2;
           ball.castShadow = true;
@@ -1641,93 +2204,274 @@ export function buildStage(
           group.add(pG);
 
           pendulums.push({
-            pivotX: 0,
-            pivotY: 10.2,
+            pivotX: px,
+            pivotY: py + 10.2,
             pivotZ: pz,
             ropeLen: 8.2,
             ballRadius: 1.45,
             maxAngle: 0.72,
-            speed: 2.1,
+            speed: 2.05,
             phase,
-            curX: 0,
-            curY: 2.0,
+            curX: px,
+            curY: py + 2.0,
             curZ: pz,
             pivotGroup: pG,
           });
         });
-        addPowerUp('shield', 0, 1.35, waitCenterZ - 10);
-        addPowerUp('star', 0, 1.35, waitCenterZ - 20);
-      } else if (variant === 3) {
-        // Variant D: Trampoline Jump Pads + Moving Center Bridge
-        addBoxPlatform(`quiz_cor_a_${s}`, 0, 0, waitCenterZ - 10.5, 16, 2, 11, 0xf8fafc, {
-          tex: gridTex,
-          repeat: [4, 3],
-          railSides: true,
-        });
-        addBoxPlatform(`quiz_bounce_${s}`, 0, 0.25, waitCenterZ - 13.8, 5.2, 0.5, 3.6, 0xf43f5e, {
-          bouncy: true,
-          bounceVelocity: 14.5,
-        });
-        addBoxPlatform(`quiz_bridge_${s}`, 0, 0.3, waitCenterZ - 21, 9.5, 1.6, 10, accentHex, {
-          movingX: { amp: 3.4, speed: 1.65, phase: s * 0.9 },
-        });
-        addBoxPlatform(`quiz_cor_b_${s}`, 0, 0, waitCenterZ - 30.5, 16, 2, 9, 0xf8fafc, {
+
+        addQuizItem('shield', 9.0, wy + 0.65, waitCenterZ - 19.2);
+        addQuizItem('shockwave', -1.0, wy - 0.25, waitCenterZ - 25.5);
+        waypoints.push(
+          { x: 9.0, y: wy - 0.7, z: waitCenterZ - 19.2 },
+          { x: -1.0, y: wy - 1.6, z: waitCenterZ - 25.5 },
+          { x: -10.5, y: ny + 0.6, z: waitCenterZ - 32.5 },
+          { x: nx, y: ny, z: quizGateZ }
+        );
+      } else if (s === 6) {
+        // STAGE 7: Skyline Stumble Jump Tower (wx=-14, y=8.0 -> nx=22, y=12.2)
+        // Giant neon trampoline climb (+4.2m UP!) + safe stairs -> sideways moving sky bridges (+36m RIGHT)!
+        addBoxPlatform('q6_launch', -12.5, wy, waitCenterZ - 15.2, 16.5, 2, 9.5, 0xf8fafc, {
           tex: gridTex,
           repeat: [4, 2],
-          railSides: true,
         });
-        addPowerUp('speed', 4.6, 1.35, waitCenterZ - 10);
-      } else {
-        // Variant E: Zig-Zag Bumper Gauntlet + Sweeper + Shockwave
-        addBoxPlatform(`quiz_cor_${s}`, 0, 0, corridorCenterZ, 16, 2, 30, 0xf8fafc, {
+        // Twin super bounce drums launching straight up +4.2m!
+        addLilyDrum('q6_bounce1', -15.8, wy + 0.35, waitCenterZ - 17.5, 3.2, 17.6, 0x06b6d4);
+        addLilyDrum('q6_bounce2', -9.2, wy + 0.35, waitCenterZ - 17.5, 3.2, 17.6, 0xec4899);
+
+        // Safe Stepped Backup Stairs alongside bounce pads (guarantees 100% passability!)
+        addBoxPlatform('q6_stair1', -5.5, wy + 1.4, waitCenterZ - 18.8, 5.5, 1.5, 5.5, 0x38bdf8);
+        addBoxPlatform('q6_stair2', -5.5, wy + 2.8, waitCenterZ - 23.0, 5.5, 1.5, 5.5, 0x06b6d4);
+
+        // High-Altitude Neon Sky Deck (y = 12.2!)
+        addBoxPlatform('q6_skydeck', -9.5, ny, waitCenterZ - 25.5, 13.5, 2, 9.2, 0x0f172a, {
           tex: gridTex,
-          repeat: [4, 7],
-          railSides: true,
+          repeat: [3, 2],
         });
-        const zigPts: [number, number][] = [
-          [-4.2, waitCenterZ - 12],
-          [4.2, waitCenterZ - 12],
-          [0, waitCenterZ - 18],
-          [-4.5, waitCenterZ - 25],
-          [4.5, waitCenterZ - 25],
-        ];
-        zigPts.forEach(([bx, bz], bi) => {
-          const bm = createBumperMesh(1.25, 2.2, bi % 2 === 0 ? 0xf59e0b : accentHex);
-          bm.position.set(bx, 0, bz);
+        addDirectionArrow(-5.0, ny, waitCenterZ - 26.5, -Math.PI * 0.44, 0x06b6d4);
+
+        // Twin Horizontally Gliding Sky Bridges traversing SIDEWAYS RIGHT (+X)!
+        addBoxPlatform('q6_mov1', 2.0, ny, waitCenterZ - 28.5, 11.5, 1.6, 8.2, 0x6366f1, {
+          movingX: { amp: 3.0, speed: 1.45, phase: 0 },
+        });
+        addBoxPlatform('q6_mov2', 13.0, ny, waitCenterZ - 32.5, 11.5, 1.6, 8.2, 0x38bdf8, {
+          movingX: { amp: 3.0, speed: 1.55, phase: Math.PI * 0.9 },
+        });
+        addBoxPlatform('q6_end', 21.5, ny, waitCenterZ - 35.5, 12.0, 2, 7.2, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [3, 2],
+        });
+
+        addSkyRingDecor(2.0, ny, waitCenterZ - 28.5, accentHex, 10.5);
+        addQuizItem('jump', -12.5, wy + 1.35, waitCenterZ - 14.0);
+        addQuizItem('star', 2.0, ny + 1.35, waitCenterZ - 28.5);
+        addQuizItem('speed', 13.0, ny + 1.35, waitCenterZ - 32.5);
+        waypoints.push(
+          { x: -5.5, y: wy + 1.4, z: waitCenterZ - 18.8, jump: true },
+          { x: -5.5, y: wy + 2.8, z: waitCenterZ - 23.0, jump: true },
+          { x: -8.5, y: ny, z: waitCenterZ - 25.5, jump: true },
+          { x: 2.0, y: ny, z: waitCenterZ - 28.5 },
+          { x: 13.0, y: ny, z: waitCenterZ - 32.5 },
+          { x: nx, y: ny, z: quizGateZ }
+        );
+      } else if (s === 7) {
+        // STAGE 8: Treetop Tumble Two-Tier Course (wx=22, y=12.2 -> nx=-12, y=9.8)
+        // True 2-Floor Fall Guys Choice: Upper Canopy Jump Route vs Lower Sideways Conveyor Route!
+        addBoxPlatform('q7_fork', 19.5, wy, waitCenterZ - 14.2, 16, 2, 7.2, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 2],
+        });
+        addDirectionArrow(15.0, wy, waitCenterZ - 15.2, Math.PI * 0.45, 0x22c55e);
+
+        // UPPER ROUTE (Canopy Jump Climb, y = wy + 1.2 = 13.4!): fast shortcut + bonus star!
+        addBoxPlatform('q7_up1', 10.5, wy + 1.2, waitCenterZ - 19.0, 11.5, 1.6, 6.8, 0x22c55e);
+        addLilyDrum('q7_up_lily', 1.0, wy + 1.3, waitCenterZ - 23.5, 3.4, 15.6, 0xec4899);
+        addBoxPlatform('q7_up2', -8.0, wy + 1.2, waitCenterZ - 28.5, 11.5, 1.6, 7.2, 0x10b981);
+
+        // LOWER ROUTE (Wide Sideways Turbo Conveyor, y = ny = 9.8!): steady fast slide!
+        addBoxPlatform('q7_low_belt', 7.0, ny, waitCenterZ - 28.0, 27.5, 2, 9.2, 0x0ea5e9, {
+          tex: boostTex,
+          repeat: [5, 2],
+          conveyorX: -6.5,
+          conveyorZ: -2.2,
+        });
+        for (const [bx, bz] of [
+          [11.0, waitCenterZ - 26.5],
+          [3.0, waitCenterZ - 29.5],
+          [-4.0, waitCenterZ - 27.0],
+        ]) {
+          const bm = createBumperMesh(1.2, 2.2, 0xf59e0b);
+          bm.position.set(bx, ny, bz);
           group.add(bm);
-          bumpers.push({ x: bx, y: 0, z: bz, radius: 1.3, height: 2.2, impulse: 13.5, pulseTimer: 0, mesh: bm });
+          bumpers.push({ x: bx, y: ny, z: bz, radius: 1.25, height: 2.2, impulse: 13, pulseTimer: 0, mesh: bm });
+        }
+        addBoxPlatform('q7_low_out', -10.5, ny, waitCenterZ - 34.5, 15.5, 2, 8.0, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [4, 2],
         });
-        addPowerUp('shockwave', 0, 1.35, waitCenterZ - 12);
-        addPowerUp('star', 0, 1.35, waitCenterZ - 25);
+
+        addSkyRingDecor(3.0, wy + 1.2, waitCenterZ - 24.0, accentHex, 10.8);
+        addQuizItem('star', 10.5, wy + 2.55, waitCenterZ - 19.0);
+        addQuizItem('speed', 11.0, ny + 1.35, waitCenterZ - 29.5);
+        addQuizItem('shield', -8.0, wy + 2.55, waitCenterZ - 28.5);
+        waypoints.push(
+          { x: 10.5, y: wy + 1.2, z: waitCenterZ - 19.0, jump: true },
+          { x: 1.0, y: ny, z: waitCenterZ - 27.5 },
+          { x: -10.5, y: ny, z: waitCenterZ - 34.5 },
+          { x: nx, y: ny, z: quizGateZ }
+        );
+      } else if (s === 8) {
+        // STAGE 9: Whirlygig Spin Tower (wx=-12, y=9.8 -> nx=16, y=12.2)
+        // Multi-level circular discs sweeping SIDEWAYS RIGHT (+28m) & climbing +2.4m with dual sweeper fans!
+        addBoxPlatform('q8_entry', -9.5, wy, waitCenterZ - 14.0, 14, 2, 6.8, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [3, 2],
+        });
+        addDirectionArrow(-6.5, wy, waitCenterZ - 15.2, -Math.PI * 0.42, 0xa855f7);
+
+        // Disc 1 (+0.8m jump step!)
+        addQuizTurntable(-1.5, wy + 0.8, waitCenterZ - 20.0, 8.2, 1.15, 0xf43f5e);
+        const swW1 = createSweeperMesh(7.0, true, 0.36, 0xfacc15);
+        swW1.position.set(-1.5, wy + 1.52, waitCenterZ - 20.0);
+        group.add(swW1);
+        sweepers.push({
+          x: -1.5,
+          y: wy + 1.52,
+          z: waitCenterZ - 20.0,
+          length: 7.0,
+          doubleSided: true,
+          beamRadius: 0.38,
+          angle: 0,
+          omega: -1.85,
+          accel: 0,
+          maxOmega: 2.0,
+          knockback: 13.0,
+          mesh: swW1,
+        });
+
+        // Mid Step-Up Bridge (+0.8m jump!)
+        addBoxPlatform('q8_step', 7.5, wy + 1.6, waitCenterZ - 26.2, 9.5, 2, 8.0, 0x38bdf8);
+
+        // Disc 2 Summit (+0.8m jump -> y = 12.2!)
+        addQuizTurntable(15.5, ny, waitCenterZ - 32.8, 8.4, -1.25, 0xa855f7);
+        const swW2 = createSweeperMesh(7.2, true, 0.36, 0x22d3ee);
+        swW2.position.set(15.5, ny + 0.72, waitCenterZ - 32.8);
+        group.add(swW2);
+        sweepers.push({
+          x: 15.5,
+          y: ny + 0.72,
+          z: waitCenterZ - 32.8,
+          length: 7.2,
+          doubleSided: true,
+          beamRadius: 0.38,
+          angle: Math.PI / 2,
+          omega: 1.95,
+          accel: 0,
+          maxOmega: 2.1,
+          knockback: 13.0,
+          mesh: swW2,
+        });
+
+        addSkyRingDecor(7.5, wy + 1.6, waitCenterZ - 26.2, accentHex, 10.6);
+        addQuizItem('shield', -1.5, wy + 2.15, waitCenterZ - 20.0);
+        addQuizItem('jump', 7.5, wy + 2.95, waitCenterZ - 26.2);
+        addQuizItem('shockwave', 15.5, ny + 1.35, waitCenterZ - 32.8);
+        waypoints.push(
+          { x: -1.5, y: wy + 0.8, z: waitCenterZ - 20.0, jump: true },
+          { x: 7.5, y: wy + 1.6, z: waitCenterZ - 26.2, jump: true },
+          { x: 15.5, y: ny, z: waitCenterZ - 32.8, jump: true },
+          { x: nx, y: ny, z: quizGateZ }
+        );
+      } else {
+        // STAGE 10: Fall Mountain Final Ascent (wx=16, y=12.2 -> nx=0, y=16.0)
+        // Epic climax climbing +3.8m UP via sideways ramp, golden turntable, and crown jump stairs!
+        addBoxPlatform('q9_entry', 14.5, wy, waitCenterZ - 14.0, 14, 2, 6.8, 0xf8fafc, {
+          tex: gridTex,
+          repeat: [3, 2],
+        });
+        addDirectionArrow(12.0, wy, waitCenterZ - 15.0, Math.PI * 0.42, 0xeab308);
+
+        // Sideways Golden Uphill Ramp going LEFT: x = 15..-1, y = 12.2 -> 14.0
+        addBoxPlatform('q9_ramp', 7.0, wy + 0.9, waitCenterZ - 18.8, 17.5, 2, 8.2, 0xf59e0b, {
+          slopeX: -1.8,
+        });
+        for (const [bx, by, bz] of [
+          [10.0, wy + 0.6, waitCenterZ - 17.8],
+          [4.0, wy + 1.2, waitCenterZ - 20.0],
+        ]) {
+          const bm = createBumperMesh(1.2, 2.2, 0xf43f5e);
+          bm.position.set(bx, by, bz);
+          group.add(bm);
+          bumpers.push({ x: bx, y: by, z: bz, radius: 1.25, height: 2.2, impulse: 13.5, pulseTimer: 0, mesh: bm });
+        }
+
+        // Giant Golden Turntable at (-1.5, 14.0) with Dual-Speed Sweeper
+        addQuizTurntable(-1.5, wy + 1.8, waitCenterZ - 25.5, 8.2, 1.3, 0xeab308);
+        const swFinal = createSweeperMesh(7.0, true, 0.38, 0xf43f5e);
+        swFinal.position.set(-1.5, wy + 2.55, waitCenterZ - 25.5);
+        group.add(swFinal);
+        sweepers.push({
+          x: -1.5,
+          y: wy + 2.55,
+          z: waitCenterZ - 25.5,
+          length: 7.0,
+          doubleSided: true,
+          beamRadius: 0.4,
+          angle: 0,
+          omega: 1.95,
+          accel: 0,
+          maxOmega: 2.15,
+          knockback: 13.5,
+          mesh: swFinal,
+        });
+
+        // Final Twin-Step Crown Ascent Stairs (+1.0m each -> y = 16.0!) + Side Bounce Shortcut
+        addBoxPlatform('q9_stair1', 0, wy + 2.8, waitCenterZ - 32.0, 13.0, 2, 6.2, 0xfbbf24);
+        addBoxPlatform('q9_stair2', 0, ny, waitCenterZ - 36.8, 15.0, 2, 6.4, 0xfef3c7, {
+          tex: finishTex,
+          repeat: [4, 2],
+        });
+        addLilyDrum('q9_bounce', -6.8, wy + 2.1, waitCenterZ - 30.2, 2.8, 16.2, 0xec4899);
+
+        addSkyRingDecor(0, ny, waitCenterZ - 33.5, 0xfacc15, 11.2);
+        addQuizItem('speed', 14.5, wy + 1.35, waitCenterZ - 14.0);
+        addQuizItem('shield', -1.5, wy + 3.15, waitCenterZ - 25.5);
+        addQuizItem('star', 0, ny + 1.35, waitCenterZ - 36.8);
+        waypoints.push(
+          { x: 7.0, y: wy + 0.9, z: waitCenterZ - 18.8 },
+          { x: -1.5, y: wy + 1.8, z: waitCenterZ - 25.5 },
+          { x: 0, y: wy + 2.8, z: waitCenterZ - 32.0, jump: true },
+          { x: 0, y: ny, z: waitCenterZ - 36.8, jump: true },
+          { x: nx, y: ny, z: quizGateZ }
+        );
       }
 
-      // 3. Quiz Gate Archway + Locked Barrier at quizGateZ
+      // 3. Quiz Gate Archway + Locked Barrier at (nx, ny, quizGateZ)
       const archGroup = new THREE.Group();
-      archGroup.position.set(0, 0, quizGateZ);
+      archGroup.position.set(nx, ny, quizGateZ);
 
-      const leftPillar = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.78, 7.6, 14), gatePillarMat);
-      leftPillar.position.set(-8.1, 3.8, 0);
+      const leftPillar = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.85, 8.0, 14), gatePillarMat);
+      leftPillar.position.set(-9.4, 4.0, 0);
       leftPillar.castShadow = true;
-      const rightPillar = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.78, 7.6, 14), gatePillarMat);
-      rightPillar.position.set(8.1, 3.8, 0);
+      const rightPillar = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.85, 8.0, 14), gatePillarMat);
+      rightPillar.position.set(9.4, 4.0, 0);
       rightPillar.castShadow = true;
 
       const signTex = createQuizBannerTexture(
         `QUIZ ${s + 1} / ${SECTION_COUNT}`,
-        '정답을 맞혀야 관문을 통과할 수 있어요!',
+        `${themeName} · 정답 후 대기 발판 탑승!`,
         bannerBg,
         '#fde047'
       );
       const topSign = new THREE.Mesh(
-        new THREE.BoxGeometry(17.8, 2.5, 1.1),
+        new THREE.BoxGeometry(20.2, 2.6, 1.1),
         new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.32, metalness: 0.1 })
       );
-      topSign.position.set(0, 7.8, 0);
+      topSign.position.set(0, 8.1, 0);
       topSign.castShadow = true;
       archGroup.add(leftPillar, rightPillar, topSign);
       group.add(archGroup);
 
-      // Glowing Rose-Amber Quiz Barrier Wall (blocks passage until solved!)
+      // Glowing Rose-Amber Quiz Barrier Wall
       const quizBarrierMat = new THREE.MeshStandardMaterial({
         color: 0xf43f5e,
         emissive: 0xe11d48,
@@ -1737,31 +2481,56 @@ export function buildStage(
         roughness: 0.12,
         side: THREE.DoubleSide,
       });
-      const quizBarrierMesh = new THREE.Mesh(new THREE.BoxGeometry(15.6, 6.4, 0.45), quizBarrierMat);
-      quizBarrierMesh.position.set(0, 3.2, quizGateZ);
+      const quizBarrierMesh = new THREE.Mesh(new THREE.BoxGeometry(18.0, 6.8, 0.45), quizBarrierMat);
+      quizBarrierMesh.position.set(nx, ny + 3.4, quizGateZ);
       group.add(quizBarrierMesh);
+
+      // Decorative floating islands flanking the sideways curves
+      const decoIsland = new THREE.Mesh(
+        new THREE.CylinderGeometry(3.6, 2.0, 2.8, 7),
+        new THREE.MeshStandardMaterial({ color: accentHex, roughness: 0.65 })
+      );
+      const sideDir = s % 2 === 0 ? -1 : 1;
+      decoIsland.position.set(midX + sideDir * 24, midY - 1.5, waitCenterZ - 26);
+      group.add(decoIsland);
 
       quizGates.push({
         index: s,
+        themeName,
+        waitCenterX: wx,
+        waitY: wy,
         waitCenterZ,
+        plazaHalfW: PLAZA_HALF_W,
+        plazaHalfD: PLAZA_HALF_D,
         startLineZ,
         startGateZ,
+        gateCenterX: nx,
+        gateY: ny,
         quizGateZ,
+        nextWaitCenterX: nx,
+        nextWaitY: ny,
         nextWaitCenterZ,
+        nextWaitingPads: [],
+        waypoints,
         startBarrierMesh,
         quizBarrierMesh,
       });
     }
 
-    // 4. Grand Golden Finish Plaza right past Quiz Gate 10!
-    const finalPlazaZ = -SECTION_COUNT * SECTION_LEN - 2;
-    addBoxPlatform('quiz_finish_plaza', 0, 0, finalPlazaZ, 24, 2, 16, 0xf8fafc, {
+    // Wire each gate[s].nextWaitingPads to Plaza (s+1)'s 20 glowing Waiting Pads!
+    for (let s = 0; s < SECTION_COUNT - 1; s++) {
+      quizGates[s].nextWaitingPads = plazaWaitingPadsByPlazaIdx[s + 1];
+    }
+
+    // 4. Grand Golden Finish Plaza right past Quiz Gate 10 at (finalNode.x, finalNode.y, finalPlazaZ)
+    const finalPlazaZ = -SECTION_COUNT * SECTION_LEN;
+    addBoxPlatform('quiz_finish_plaza', finalNode.x, finalNode.y, finalPlazaZ, 30, 2, 22, 0xf8fafc, {
       tex: finishTex,
-      repeat: [6, 4],
+      repeat: [7, 5],
       railSides: true,
     });
-    const finishArch = createArchway(21, 9.5, 0xf59e0b, true, maxAnisotropy);
-    finishArch.position.set(0, 0, finishZ);
+    const finishArch = createArchway(24, 10.0, 0xf59e0b, true, maxAnisotropy);
+    finishArch.position.set(finalNode.x, finalNode.y, finishZ);
     group.add(finishArch);
   }
 

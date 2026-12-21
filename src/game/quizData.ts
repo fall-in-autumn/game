@@ -103,15 +103,17 @@ export function cloneDefaultQuizQuestions(): QuizQuestion[] {
 
 export function normalizeShortAnswer(raw: string): string {
   return raw
+    .normalize('NFC')
+    .replace(/[０-９Ａ-Ｚａ-ｚ]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
     .trim()
     .toLowerCase()
     .replace(/\s+/g, '')
-    .replace(/[.,!?'"`~]/g, '');
+    .replace(/[.,!?'"`~\-·•()\[\]]/g, '');
 }
 
 export function checkQuizAnswer(
   question: QuizQuestion,
-  payload: { optionIndex?: number; textAnswer?: string }
+  payload: { optionIndex?: number; textAnswer?: string; text?: string }
 ): boolean {
   if (question.type === 'multiple_choice') {
     return (
@@ -119,10 +121,16 @@ export function checkQuizAnswer(
       payload.optionIndex === question.correctIndex
     );
   }
-  const userNorm = normalizeShortAnswer(payload.textAnswer || '');
+  const rawInput =
+    typeof payload.textAnswer === 'string'
+      ? payload.textAnswer
+      : typeof payload.text === 'string'
+        ? payload.text
+        : '';
+  const userNorm = normalizeShortAnswer(rawInput);
   if (!userNorm) return false;
   const accepted = question.correctAnswer
-    .split(',')
+    .split(/[,/;]+/)
     .map((part) => normalizeShortAnswer(part))
     .filter((part) => part.length > 0);
   if (accepted.length === 0) return false;

@@ -79,8 +79,8 @@ export const STAGES: StageMeta[] = [
     subtitle: 'Quiz Relay (10 Stages)',
     category: 'quiz_relay',
     categoryLabel: '퀴즈 릴레이',
-    description: '같은 출발선에서 달려 총 10개의 퀴즈 관문을 돌파하세요! 정답을 맞혀야 다음 대기 공간으로 통과할 수 있습니다.',
-    durationSec: 360,
+    description: '같은 출발선에서 달려 총 10개의 퀴즈 관문을 돌파하세요! 정답 후 빈 대기 발판에 올라가면 전원 동시 출발합니다.',
+    durationSec: 720,
     accentHex: '#22d3ee',
   },
 ];
@@ -96,7 +96,43 @@ export const STAGE_MAP: Record<StageId, StageMeta> = STAGES.reduce(
 );
 
 export type RoundCount = 1 | 3 | 5 | 7;
-export type GameMode = 'solo_knockout' | 'solo_cumulative' | 'team_cumulative' | 'quiz_relay';
+export type GameMode =
+  | 'race'
+  | 'survival'
+  | 'team_cumulative'
+  | 'final'
+  | 'quiz_relay'
+  | 'solo_knockout'
+  | 'solo_cumulative';
+
+export function getGameModeLabel(mode: GameMode): string {
+  switch (mode) {
+    case 'race':
+      return '레이스';
+    case 'survival':
+      return '생존';
+    case 'team_cumulative':
+      return '팀';
+    case 'final':
+      return '결승전';
+    case 'quiz_relay':
+      return '퀴즈 릴레이';
+    case 'solo_cumulative':
+      return '개인 누적 점수전';
+    case 'solo_knockout':
+    default:
+      return '개인 탈락전';
+  }
+}
+
+export function isKnockoutMode(mode: GameMode): boolean {
+  return (
+    mode === 'race' ||
+    mode === 'survival' ||
+    mode === 'final' ||
+    mode === 'solo_knockout'
+  );
+}
 export type StagePickMode = 'random' | 'manual';
 export type PatternType = 'solid' | 'twotone' | 'stripe' | 'star';
 export type VisorStyle = 'classic' | 'happy' | 'cool' | 'wink';
@@ -160,16 +196,20 @@ export interface MatchConfig {
   stagePickMode: StagePickMode;
   selectedStages: StageId[];
   quizQuestions?: QuizQuestion[];
+  quizItemsEnabled?: boolean;
+  quizTimeLimitSec?: number;
 }
 
 export const DEFAULT_MATCH_CONFIG: MatchConfig = {
   roundCount: 3,
-  mode: 'solo_knockout',
+  mode: 'race',
   teamCount: 2,
   teamElimination: false,
   stagePickMode: 'random',
-  selectedStages: ['obstacle_sprint', 'hex_drop', 'crown_blitz'],
+  selectedStages: ['obstacle_sprint', 'whirly_seesaw', 'obstacle_sprint'],
   quizQuestions: cloneDefaultQuizQuestions(),
+  quizItemsEnabled: true,
+  quizTimeLimitSec: 45,
 };
 
 export type PowerUpType = 'speed' | 'jump' | 'shield' | 'shockwave' | 'star';
@@ -234,12 +274,18 @@ export type GamePhase =
 export interface QuizHudState {
   sectionIndex: number;
   totalSections: number;
+  sectionThemeName: string;
   subPhase: 'align_countdown' | 'running';
   alignCountdown: number;
   sectionTimeLeftSec: number;
+  sectionTimeLimitSec: number;
+  speedBonusPreview: number;
+  itemsEnabled: boolean;
   promptQuestion: QuizQuestion | null;
   passedCurrentGate: boolean;
   inWaitingPlaza: boolean;
+  onWaitingPad: boolean;
+  padReadyCount: number;
   waitingCount: number;
   totalRunners: number;
   solvedCount: number;
@@ -340,23 +386,61 @@ export function buildPlaylist(config: MatchConfig): StageId[] {
     return ['quiz_relay'];
   }
   const count = config.roundCount;
+  const racePool: StageId[] = ['obstacle_sprint', 'whirly_seesaw'];
+  const survivalPool: StageId[] = ['hex_drop', 'jump_sweeper'];
+  const allPool: StageId[] = [
+    'obstacle_sprint',
+    'whirly_seesaw',
+    'hex_drop',
+    'jump_sweeper',
+    'crown_blitz',
+  ];
+
   if (config.stagePickMode === 'manual') {
+    const fallbackPool =
+      config.mode === 'race'
+        ? racePool
+        : config.mode === 'survival'
+          ? survivalPool
+          : config.mode === 'final'
+            ? (['crown_blitz'] as StageId[])
+            : allPool;
     const out: StageId[] = [];
     for (let i = 0; i < count; i++) {
       const candidate = config.selectedStages[i];
       out.push(
         candidate && candidate !== 'quiz_relay'
           ? candidate
-          : REGULAR_STAGES[i % REGULAR_STAGES.length].id
+          : fallbackPool[i % fallbackPool.length]
       );
     }
     return out;
   }
 
-  // Balanced random playlist: mixes races and survival, ends with crown_blitz or survival final
-  const racePool: StageId[] = ['obstacle_sprint', 'whirly_seesaw'];
-  const survivalPool: StageId[] = ['hex_drop', 'jump_sweeper'];
-  const allPool: StageId[] = ['obstacle_sprint', 'whirly_seesaw', 'hex_drop', 'jump_sweeper', 'crown_blitz'];
+  // Fall Guys Mode-Specific Random Playlists
+  if (config.mode === 'race') {
+    const startIdx = Math.floor(Math.random() * racePool.length);
+    return Array.from({ length: count }, (_, i) => racePool[(startIdx + i) % racePool.length]);
+  }
+
+  if (config.mode === 'survival') {
+    const startIdx = Math.floor(Math.random() * survivalPool.length);
+    return Array.from(
+      { length: count },
+      (_, i) => survivalPool[(startIdx + i) % survivalPool.length]
+    );
+  }
+
+  if (config.mode === 'final') {
+    if (count === 1) return ['crown_blitz'];
+    const finalsMid: StageId[] = ['crown_blitz', 'hex_drop', 'jump_sweeper'];
+    const playlist: StageId[] = [];
+    for (let i = 0; i < count - 1; i++) {
+      playlist.push(finalsMid[i % finalsMid.length]);
+    }
+    playlist.push('crown_blitz');
+    return playlist;
+  }
 
   if (count === 1) {
     return [allPool[Math.floor(Math.random() * allPool.length)]];
@@ -371,7 +455,6 @@ export function buildPlaylist(config: MatchConfig): StageId[] {
     }
     playlist.push(pick);
   }
-  // Final round favors Crown Blitz or survival final
   const finalPool: StageId[] =
     config.mode === 'team_cumulative' || config.mode === 'solo_cumulative'
       ? ['crown_blitz']

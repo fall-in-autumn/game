@@ -69,10 +69,14 @@ function shuffleArray<T>(items: T[]): T[] {
 }
 
 function parseGameMode(raw: unknown): GameMode {
+  if (raw === 'race') return 'race';
+  if (raw === 'survival') return 'survival';
   if (raw === 'team_cumulative') return 'team_cumulative';
-  if (raw === 'solo_cumulative') return 'solo_cumulative';
+  if (raw === 'final') return 'final';
   if (raw === 'quiz_relay') return 'quiz_relay';
-  return 'solo_knockout';
+  if (raw === 'solo_cumulative') return 'solo_cumulative';
+  if (raw === 'solo_knockout') return 'solo_knockout';
+  return 'race';
 }
 
 function randomRoomCode(): string {
@@ -134,6 +138,8 @@ function sanitizeRoomSettings(settings: RoomMatchSettings): RoomMatchSettings {
       );
     }
   }
+  const rawQuizLimit = Math.trunc(Number(settings.quizTimeLimitSec) || 45);
+  const quizTimeLimitSec = Math.max(10, Math.min(60, rawQuizLimit));
   return {
     roundCount,
     mode,
@@ -145,6 +151,8 @@ function sanitizeRoomSettings(settings: RoomMatchSettings): RoomMatchSettings {
     stagePickMode,
     selectedStages,
     quizQuestions: sanitizeQuizQuestions(settings.quizQuestions),
+    quizItemsEnabled: settings.quizItemsEnabled !== false,
+    quizTimeLimitSec,
     teacherMode: settings.teacherMode === 'player' ? 'player' : 'spectator',
     fillWithBots: settings.fillWithBots !== false,
   };
@@ -412,6 +420,8 @@ export class ClassroomRoomClient {
           stagePickMode: d.stagePickMode,
           selectedStages: Array.isArray(d.selectedStages) ? d.selectedStages : [],
           quizQuestions: d.quizQuestions,
+          quizItemsEnabled: d.quizItemsEnabled !== false,
+          quizTimeLimitSec: Number(d.quizTimeLimitSec) || 25,
           teacherMode: d.teacherMode,
           fillWithBots: Boolean(d.fillWithBots),
         });
@@ -647,6 +657,8 @@ export class ClassroomRoomClient {
         selectedStages: settings.selectedStages,
         playlist,
         quizQuestions: sanitizeQuizQuestions(settings.quizQuestions),
+        quizItemsEnabled: settings.quizItemsEnabled !== false,
+        quizTimeLimitSec: Math.trunc(settings.quizTimeLimitSec || 25),
         teacherMode: settings.teacherMode,
         fillWithBots: Boolean(settings.fillWithBots),
         currentRoundIdx: 0,
@@ -782,6 +794,8 @@ export class ClassroomRoomClient {
         stagePickMode: d.stagePickMode,
         selectedStages: Array.isArray(d.selectedStages) ? d.selectedStages : [],
         quizQuestions: d.quizQuestions,
+        quizItemsEnabled: d.quizItemsEnabled !== false,
+        quizTimeLimitSec: Number(d.quizTimeLimitSec) || 25,
         teacherMode: d.teacherMode,
         fillWithBots: Boolean(d.fillWithBots),
       });
@@ -929,6 +943,8 @@ export class ClassroomRoomClient {
       selectedStages: settings.selectedStages,
       playlist,
       quizQuestions: sanitizeQuizQuestions(settings.quizQuestions),
+      quizItemsEnabled: settings.quizItemsEnabled !== false,
+      quizTimeLimitSec: Math.trunc(settings.quizTimeLimitSec || 25),
       teacherMode: settings.teacherMode,
       fillWithBots: settings.fillWithBots,
       updatedAt: serverTimestamp(),

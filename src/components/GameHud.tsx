@@ -1,18 +1,18 @@
 import React, { useRef } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Eye,
-  FastForward,
   LogOut,
-  Music,
   UserMinus,
   Video,
-  Volume2,
-  VolumeX,
   WifiOff,
 } from 'lucide-react';
 import { RoomMember } from '../game/roomTypes';
 import { HudSnapshot, STAGE_MAP, TEAMS } from '../game/types';
+import { BgmVolumeControl } from './BgmVolumeControl';
 
 interface GameHudProps {
   hud: HudSnapshot;
@@ -21,8 +21,10 @@ interface GameHudProps {
   disconnectedMembers?: RoomMember[];
   onKickMember?: (clientId: string) => void;
   bgmEnabled?: boolean;
+  bgmVolume?: number;
   muted?: boolean;
   onToggleBgm?: () => void;
+  onChangeBgmVolume?: (volume: number) => void;
   onToggleMute?: () => void;
   onExitMatch: () => void;
   onTouchMove: (x: number, z: number) => void;
@@ -39,15 +41,16 @@ export const GameHud: React.FC<GameHudProps> = ({
   disconnectedMembers = [],
   onKickMember,
   bgmEnabled = true,
+  bgmVolume = 0.65,
   muted = false,
   onToggleBgm,
+  onChangeBgmVolume,
   onToggleMute,
   onExitMatch,
   onTouchMove,
   onJump,
   onDive,
   onSelectSpectateTarget,
-  onAdvanceQuizSection,
 }) => {
   const stageMeta = STAGE_MAP[hud.stageId];
   const joyBaseRef = useRef<HTMLDivElement | null>(null);
@@ -84,12 +87,18 @@ export const GameHud: React.FC<GameHudProps> = ({
   const isTeamMode = hud.teamStandings.length > 0;
   const playerTeam = hud.playerTeamId !== null ? TEAMS[hud.playerTeamId] : null;
   const quiz = hud.quizState;
-  const canSkipQuizWait =
-    Boolean(quiz && onAdvanceQuizSection && hud.phase === 'playing') &&
-    quiz!.subPhase === 'running' &&
-    quiz!.sectionIndex < quiz!.totalSections - 1 &&
-    ((!roomCode && quiz!.passedCurrentGate) ||
-      (isRoomHost && (quiz!.passedCurrentGate || hud.isSpectator) && quiz!.waitingCount > 0));
+  const canSpectate =
+    hud.isSpectator ||
+    (hud.phase === 'playing' && (hud.playerFinished || hud.playerEliminated));
+
+  const cycleSpectateTarget = (delta: number) => {
+    if (!onSelectSpectateTarget) return;
+    const ids = ['overview', ...hud.spectatorTargets.map((t) => t.id)];
+    if (ids.length <= 1) return;
+    const curIdx = ids.indexOf(hud.spectateTargetId);
+    const nextIdx = (curIdx < 0 ? 0 : curIdx + delta + ids.length) % ids.length;
+    onSelectSpectateTarget(ids[nextIdx]);
+  };
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4">
@@ -99,9 +108,15 @@ export const GameHud: React.FC<GameHudProps> = ({
         <div className="hud-panel pointer-events-auto rounded-xl px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
             {quiz ? (
-              <span className="font-mono-num font-bold text-amber-400">
-                QUIZ {quiz.sectionIndex + 1}/{quiz.totalSections}
-              </span>
+              <>
+                <span className="font-mono-num font-bold text-amber-400">
+                  QUIZ {quiz.sectionIndex + 1}/{quiz.totalSections}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className={quiz.itemsEnabled ? 'font-bold text-cyan-300' : 'text-slate-400'}>
+                  {quiz.itemsEnabled ? '아이템전' : '노아이템'}
+                </span>
+              </>
             ) : (
               <span className="font-mono-num font-bold text-amber-400">
                 라운드 {hud.currentRound}/{hud.totalRounds}
@@ -132,7 +147,7 @@ export const GameHud: React.FC<GameHudProps> = ({
           </div>
           <div className="mt-0.5 flex items-baseline gap-2">
             <span className="font-display text-base font-extrabold text-white">
-              {stageMeta.name}
+              {quiz ? quiz.sectionThemeName : stageMeta.name}
             </span>
             <span className="text-[10px] font-bold text-amber-300/80">by 의리T</span>
           </div>
@@ -177,12 +192,12 @@ export const GameHud: React.FC<GameHudProps> = ({
               <div>
                 <span className="block text-[11px] font-semibold text-slate-400">
                   {hud.isSpectator
-                    ? '대기 공간 통과자'
-                    : `대기 공간 ${quiz.waitingCount}/${quiz.totalRunners}명 · 내 점수`}
+                    ? '대기 발판 탑승'
+                    : `발판 탑승 ${quiz.padReadyCount}/${quiz.totalRunners}명 · 내 점수`}
                 </span>
                 <span className="font-mono-num text-lg font-extrabold text-white">
                   {hud.isSpectator
-                    ? `${quiz.waitingCount} / ${quiz.totalRunners}명`
+                    ? `${quiz.padReadyCount} / ${quiz.totalRunners}명`
                     : `${hud.playerRoundScore}점 · ${quiz.solvedCount}/${quiz.totalSections}문제`}
                 </span>
               </div>
@@ -226,32 +241,16 @@ export const GameHud: React.FC<GameHudProps> = ({
             )}
           </div>
 
-          {onToggleBgm && (
-            <button
-              type="button"
-              onClick={onToggleBgm}
-              title={bgmEnabled ? '배경음악 끄기' : '배경음악 켜기'}
-              aria-label={bgmEnabled ? '배경음악 끄기' : '배경음악 켜기'}
-              className={`hud-panel pointer-events-auto flex h-11 w-11 items-center justify-center rounded-xl transition-colors ${
-                bgmEnabled && !muted
-                  ? 'text-amber-400 hover:text-amber-300'
-                  : 'text-slate-500 hover:text-slate-200'
-              }`}
-            >
-              <Music className="h-4 w-4" />
-            </button>
-          )}
-
-          {onToggleMute && (
-            <button
-              type="button"
-              onClick={onToggleMute}
-              title={muted ? '소리 켜기' : '전체 음소거'}
-              aria-label={muted ? '소리 켜기' : '전체 음소거'}
-              className="hud-panel pointer-events-auto flex h-11 w-11 items-center justify-center rounded-xl text-slate-300 transition-colors hover:text-white"
-            >
-              {muted ? <VolumeX className="h-4 w-4 text-rose-400" /> : <Volume2 className="h-4 w-4" />}
-            </button>
+          {onToggleBgm && onToggleMute && onChangeBgmVolume && (
+            <BgmVolumeControl
+              compact
+              bgmEnabled={bgmEnabled}
+              bgmVolume={bgmVolume}
+              muted={muted}
+              onToggleBgm={onToggleBgm}
+              onChangeBgmVolume={onChangeBgmVolume}
+              onToggleMute={onToggleMute}
+            />
           )}
 
           <button
@@ -283,7 +282,7 @@ export const GameHud: React.FC<GameHudProps> = ({
           <div className="flex flex-col items-center">
             <div className="hud-panel-strong rounded-2xl border border-sky-400/50 px-5 py-2 text-center">
               <p className="font-display text-sm font-black text-sky-300">
-                STAGE {quiz.sectionIndex + 1} / {quiz.totalSections} · 모두 같은 출발선 정렬!
+                STAGE {quiz.sectionIndex + 1} / {quiz.totalSections} · {quiz.sectionThemeName} · 전원 동시 출발!
               </p>
             </div>
             {quiz.alignCountdown > 0 && (
@@ -296,46 +295,44 @@ export const GameHud: React.FC<GameHudProps> = ({
         {hud.phase === 'playing' &&
           quiz &&
           quiz.subPhase === 'running' &&
+          !hud.isSpectator &&
           quiz.passedCurrentGate &&
           !hud.playerFinished &&
           quiz.sectionIndex < quiz.totalSections - 1 && (
-            <div className="hud-panel-strong pointer-events-auto flex flex-wrap items-center justify-center gap-3 rounded-2xl border border-emerald-400/50 bg-emerald-950/75 px-4 py-2.5 shadow-lg">
-              <div className="flex items-center gap-2 text-xs font-extrabold text-emerald-200">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                <span>
-                  {quiz.sectionIndex + 1}번 퀴즈 통과! 다음 구간 대기 공간 ({quiz.waitingCount}/
-                  {quiz.totalRunners}명 · {quiz.sectionTimeLeftSec}초 후 동시 출발)
-                </span>
-              </div>
-              {canSkipQuizWait && (
-                <button
-                  type="button"
-                  onClick={onAdvanceQuizSection}
-                  className="flex items-center gap-1 rounded-lg bg-emerald-400 px-3 py-1 text-[11px] font-black text-slate-950 transition-colors hover:bg-emerald-300"
-                >
-                  <FastForward className="h-3.5 w-3.5" />
-                  다음 구간 바로 출발
-                </button>
+            <div
+              className={`hud-panel-strong flex flex-wrap items-center justify-center gap-2.5 rounded-2xl border px-4 py-2.5 shadow-lg ${
+                quiz.onWaitingPad
+                  ? 'border-emerald-400/60 bg-emerald-950/80'
+                  : 'border-amber-400/80 bg-rose-950/85'
+              }`}
+            >
+              {quiz.onWaitingPad ? (
+                <div className="flex items-center gap-2 text-xs font-extrabold text-emerald-200">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                  <span>
+                    대기 발판 탑승 완료! ({quiz.padReadyCount}/{quiz.totalRunners}명 탑승 ·{' '}
+                    {quiz.sectionTimeLeftSec}초 후 전원 동시 출발)
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-xs font-extrabold text-amber-200">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>
+                    빈 대기 발판 위에 올라가세요! 미탑승 시 -30점 감점 ({quiz.sectionTimeLeftSec}초 남음)
+                  </span>
+                </div>
               )}
             </div>
           )}
         {hud.phase === 'playing' &&
           hud.isSpectator &&
-          canSkipQuizWait &&
           quiz &&
-          !quiz.passedCurrentGate && (
-            <div className="hud-panel-strong pointer-events-auto mt-2 flex items-center gap-2 rounded-xl border border-sky-400/40 px-3.5 py-2 text-xs">
+          quiz.subPhase === 'running' &&
+          quiz.sectionIndex < quiz.totalSections - 1 && (
+            <div className="hud-panel-strong mt-2 flex items-center gap-2 rounded-xl border border-sky-400/40 px-3.5 py-2 text-xs">
               <span className="font-bold text-sky-200">
-                대기 공간 도착 {quiz.waitingCount}/{quiz.totalRunners}명
+                대기 발판 탑승 {quiz.padReadyCount}/{quiz.totalRunners}명 · {quiz.sectionTimeLeftSec}초 후 전원 동시 출발
               </span>
-              <button
-                type="button"
-                onClick={onAdvanceQuizSection}
-                className="flex items-center gap-1 rounded-lg bg-sky-400 px-2.5 py-1 text-[11px] font-black text-slate-950 hover:bg-sky-300"
-              >
-                <FastForward className="h-3 w-3" />
-                다음 구간 출발
-              </button>
             </div>
           )}
         {hud.phase === 'playing' && hud.statusBanner && (
@@ -391,16 +388,50 @@ export const GameHud: React.FC<GameHudProps> = ({
         )}
       </div>
 
-      {/* Bottom Area: Teacher Spectator Camera Bar OR Player Controls */}
-      {hud.isSpectator ? (
+      {/* Bottom Area: Spectator Camera Bar (Teacher OR Finished/Eliminated Player) OR Player Controls */}
+      {canSpectate ? (
         <div className="pointer-events-auto mx-auto flex w-full max-w-4xl flex-col gap-2">
           <div className="hud-panel-strong rounded-2xl px-4 py-2.5">
-            <div className="mb-2 flex items-center justify-between text-xs text-slate-300">
-              <div className="flex items-center gap-1.5 font-bold text-sky-300">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
+              <div
+                className={`flex items-center gap-1.5 font-bold ${
+                  hud.isSpectator
+                    ? 'text-sky-300'
+                    : hud.playerFinished
+                      ? 'text-emerald-300'
+                      : 'text-rose-300'
+                }`}
+              >
                 <Eye className="h-3.5 w-3.5" />
-                교사 관전 시점 선택
+                {hud.isSpectator
+                  ? '교사 관전 시점 선택'
+                  : hud.playerFinished
+                    ? '결승 통과! 다른 참가자 관전하기'
+                    : '탈락 · 다른 참가자 관전하기'}
               </div>
-              <span className="text-[11px] text-slate-400">드래그 또는 Q·E 키로 카메라 회전</span>
+              <div className="flex items-center gap-2">
+                <span className="hidden text-[11px] text-slate-400 sm:inline">
+                  드래그 또는 Q·E 키로 카메라 회전
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => cycleSpectateTarget(-1)}
+                    aria-label="이전 참가자 관전"
+                    className="flex h-6 w-6 items-center justify-center rounded-lg border border-white/15 bg-slate-900 text-slate-200 transition-colors hover:border-amber-400 hover:text-amber-300"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => cycleSpectateTarget(1)}
+                    aria-label="다음 참가자 관전"
+                    className="flex h-6 w-6 items-center justify-center rounded-lg border border-white/15 bg-slate-900 text-slate-200 transition-colors hover:border-amber-400 hover:text-amber-300"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
             </div>
             <div className="custom-scroll flex items-center gap-1.5 overflow-x-auto pb-0.5">
               <button
@@ -438,7 +469,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                     ) : t.eliminated ? (
                       <span className="text-[10px] text-rose-400">탈락</span>
                     ) : (
-                      <span className="font-mono-num text-[10px] text-slate-400">{t.score}점</span>
+                      <span className="font-mono-num text-[10px] text-sky-300">레이스 중</span>
                     )}
                   </button>
                 );

@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Clock, Lock, Send } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Clock, Lock, Send, Zap } from 'lucide-react';
 import { QuizHudState } from '../game/types';
 
 interface QuizGateModalProps {
   quizState: QuizHudState;
-  onSubmitAnswer: (payload: { optionIndex?: number; text?: string }) => boolean;
+  onSubmitAnswer: (payload: { optionIndex?: number; textAnswer?: string; text?: string }) => boolean;
 }
 
 export const QuizGateModal: React.FC<QuizGateModalProps> = ({
@@ -16,11 +16,13 @@ export const QuizGateModal: React.FC<QuizGateModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [wrongPulse, setWrongPulse] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const isComposingRef = useRef(false);
 
   useEffect(() => {
     setShortText('');
     setErrorMsg(null);
     setWrongPulse(0);
+    isComposingRef.current = false;
     if (question?.type === 'short_answer') {
       window.setTimeout(() => {
         inputRef.current?.focus();
@@ -59,13 +61,15 @@ export const QuizGateModal: React.FC<QuizGateModalProps> = ({
 
   const handleShortSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!shortText.trim()) {
+    if (isComposingRef.current) return;
+    const trimmed = shortText.trim();
+    if (!trimmed) {
       setErrorMsg('정답을 입력해 주세요.');
       setWrongPulse((p) => p + 1);
       inputRef.current?.focus();
       return;
     }
-    const ok = onSubmitAnswer({ text: shortText });
+    const ok = onSubmitAnswer({ textAnswer: trimmed, text: trimmed });
     if (!ok) {
       setErrorMsg('오답입니다! 다시 확인하고 정답을 입력해 주세요.');
       setWrongPulse((p) => p + 1);
@@ -75,9 +79,14 @@ export const QuizGateModal: React.FC<QuizGateModalProps> = ({
   };
 
   const isLowTime = quizState.sectionTimeLeftSec <= 8;
+  const totalLimit = Math.max(1, quizState.sectionTimeLimitSec || 45);
+  const timeRatio = Math.max(0, Math.min(100, Math.round((quizState.sectionTimeLeftSec / totalLimit) * 100)));
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm">
+    <div
+      className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/75 p-4"
+      onKeyDown={(e) => e.stopPropagation()}
+    >
       <div
         key={`quiz_card_${question.id}_${wrongPulse}`}
         className={`hud-panel-strong w-full max-w-xl overflow-hidden rounded-3xl border shadow-2xl transition-colors ${
@@ -85,7 +94,7 @@ export const QuizGateModal: React.FC<QuizGateModalProps> = ({
         }`}
       >
         {/* Top Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-slate-900/90 px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-slate-900/95 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <span className="flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-2.5 py-1 text-xs font-black text-amber-300">
               <Lock className="h-3.5 w-3.5" />
@@ -96,16 +105,32 @@ export const QuizGateModal: React.FC<QuizGateModalProps> = ({
             </span>
           </div>
 
-          <div
-            className={`font-mono-num flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-black ${
-              isLowTime
-                ? 'bg-rose-500/25 text-rose-300'
-                : 'bg-slate-800/90 text-slate-200'
-            }`}
-          >
-            <Clock className="h-3.5 w-3.5" />
-            <span>{quizState.sectionTimeLeftSec}초</span>
+          <div className="flex items-center gap-2">
+            <span className="font-mono-num flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[11px] font-black text-emerald-300">
+              <Zap className="h-3.5 w-3.5 text-amber-300" />
+              +{100 + quizState.speedBonusPreview}점
+            </span>
+            <div
+              className={`font-mono-num flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-black ${
+                isLowTime
+                  ? 'bg-rose-500/25 text-rose-300'
+                  : 'bg-slate-800/90 text-slate-200'
+              }`}
+            >
+              <Clock className="h-3.5 w-3.5" />
+              <span>{quizState.sectionTimeLeftSec}초</span>
+            </div>
           </div>
+        </div>
+
+        {/* Per-Question Countdown Progress Bar */}
+        <div className="h-1.5 w-full bg-slate-900">
+          <div
+            className={`h-full transition-all duration-200 ${
+              isLowTime ? 'bg-rose-500' : timeRatio < 50 ? 'bg-amber-400' : 'bg-cyan-400'
+            }`}
+            style={{ width: `${timeRatio}%` }}
+          />
         </div>
 
         {/* Question Body */}
@@ -114,7 +139,9 @@ export const QuizGateModal: React.FC<QuizGateModalProps> = ({
             {question.prompt}
           </p>
           <p className="mt-1.5 text-xs font-medium text-slate-400">
-            정답을 맞히면 퀴즈 관문이 열리고 다음 구간 대기 공간으로 이동합니다.
+            {quizState.sectionIndex < quizState.totalSections - 1
+              ? `정답 시 +${100 + quizState.speedBonusPreview}점! 통과 후 넓은 대기 공간의 빈 발판 위에 올라가 다음 출발을 기다리세요.`
+              : `마지막 10번 문제! 정답 시 +${100 + quizState.speedBonusPreview}점 획득 후 결승선으로 질주하세요!`}
           </p>
 
           {/* Answer Input Area */}
@@ -141,6 +168,12 @@ export const QuizGateModal: React.FC<QuizGateModalProps> = ({
                   ref={inputRef}
                   type="text"
                   value={shortText}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    isComposingRef.current = false;
+                  }}
                   onChange={(e) => {
                     setShortText(e.target.value);
                     if (errorMsg) setErrorMsg(null);

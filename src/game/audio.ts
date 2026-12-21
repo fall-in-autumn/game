@@ -105,6 +105,9 @@ const TRACKS: Record<Exclude<BgmTrack, 'none'>, TrackDef> = {
   },
 };
 
+const BGM_VOLUME_STORAGE_KEY = 'tumble_royale_bgm_vol_v1';
+const BGM_MAX_GAIN = 0.34;
+
 class SoundEngine {
   private ctx: AudioContext | null = null;
   private bgmBus: GainNode | null = null;
@@ -112,10 +115,38 @@ class SoundEngine {
 
   private muted = false;
   private bgmEnabled = true;
+  private bgmVolume = 0.65;
   private activeTrack: BgmTrack = 'lobby';
   private schedulerId: number | null = null;
   private nextStepTime = 0;
   private currentStep = 0;
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      try {
+        const saved = localStorage.getItem(BGM_VOLUME_STORAGE_KEY);
+        if (saved !== null) {
+          const parsed = Number(saved);
+          if (Number.isFinite(parsed)) {
+            this.bgmVolume = Math.max(0, Math.min(1, parsed));
+            if (this.bgmVolume === 0) {
+              this.bgmEnabled = false;
+            }
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }
+
+  private getEffectiveBgmGain(): number {
+    if (this.muted || !this.bgmEnabled || this.activeTrack === 'none' || this.bgmVolume <= 0) {
+      return 0;
+    }
+    // Smooth perceptual curve
+    return Math.pow(this.bgmVolume, 1.2) * BGM_MAX_GAIN;
+  }
 
   private ensureContext(allowWhenMuted = false): AudioContext | null {
     if (this.muted && !allowWhenMuted) return null;
@@ -134,7 +165,7 @@ class SoundEngine {
       filter.Q.value = 0.7;
 
       const gain = this.ctx.createGain();
-      gain.gain.value = this.muted || !this.bgmEnabled ? 0 : 0.22;
+      gain.gain.value = this.getEffectiveBgmGain();
 
       filter.connect(gain);
       gain.connect(this.ctx.destination);
@@ -164,8 +195,8 @@ class SoundEngine {
 
   private updateBgmBusVolume(): void {
     if (!this.ctx || !this.bgmBus) return;
-    const target = this.muted || !this.bgmEnabled || this.activeTrack === 'none' ? 0 : 0.22;
-    this.bgmBus.gain.setTargetAtTime(target, this.ctx.currentTime, 0.06);
+    const target = this.getEffectiveBgmGain();
+    this.bgmBus.gain.setTargetAtTime(target, this.ctx.currentTime, 0.05);
   }
 
   public setMuted(muted: boolean): void {
@@ -173,7 +204,7 @@ class SoundEngine {
     this.updateBgmBusVolume();
     if (muted) {
       this.stopScheduler();
-    } else if (this.bgmEnabled && this.activeTrack !== 'none') {
+    } else if (this.bgmEnabled && this.bgmVolume > 0 && this.activeTrack !== 'none') {
       this.startScheduler();
     }
   }
@@ -184,10 +215,18 @@ class SoundEngine {
 
   public setBgmEnabled(enabled: boolean): void {
     this.bgmEnabled = enabled;
+    if (enabled && this.bgmVolume <= 0) {
+      this.bgmVolume = 0.5;
+      try {
+        localStorage.setItem(BGM_VOLUME_STORAGE_KEY, String(this.bgmVolume));
+      } catch {
+        // Ignore storage errors
+      }
+    }
     this.updateBgmBusVolume();
     if (!enabled) {
       this.stopScheduler();
-    } else if (!this.muted && this.activeTrack !== 'none') {
+    } else if (!this.muted && this.bgmVolume > 0 && this.activeTrack !== 'none') {
       this.unlock();
       this.startScheduler();
     }
@@ -195,6 +234,34 @@ class SoundEngine {
 
   public isBgmEnabled(): boolean {
     return this.bgmEnabled;
+  }
+
+  public setBgmVolume(volume: number): void {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.65));
+    this.bgmVolume = Math.round(clamped * 100) / 100;
+    try {
+      localStorage.setItem(BGM_VOLUME_STORAGE_KEY, String(this.bgmVolume));
+    } catch {
+      // Ignore storage errors
+    }
+    if (this.bgmVolume <= 0) {
+      this.bgmEnabled = false;
+      this.updateBgmBusVolume();
+      this.stopScheduler();
+    } else {
+      this.bgmEnabled = true;
+      if (!this.muted) {
+        this.unlock();
+      }
+      this.updateBgmBusVolume();
+      if (!this.muted && this.activeTrack !== 'none') {
+        this.startScheduler();
+      }
+    }
+  }
+
+  public getBgmVolume(): number {
+    return this.bgmVolume;
   }
 
   public setBgmTrack(track: BgmTrack): void {
@@ -206,7 +273,7 @@ class SoundEngine {
       this.stopScheduler();
       return;
     }
-    if (!this.muted && this.bgmEnabled && this.ctx && this.ctx.state === 'running') {
+    if (!this.muted && this.bgmEnabled && this.bgmVolume > 0 && this.ctx && this.ctx.state === 'running') {
       this.updateBgmBusVolume();
       this.startScheduler();
     }
@@ -216,7 +283,7 @@ class SoundEngine {
     const ctx = this.ensureContext(true);
     if (!ctx) return;
     this.updateBgmBusVolume();
-    if (!this.muted && this.bgmEnabled && this.activeTrack !== 'none') {
+    if (!this.muted && this.bgmEnabled && this.bgmVolume > 0 && this.activeTrack !== 'none') {
       this.startScheduler();
     }
   }
