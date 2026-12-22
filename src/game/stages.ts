@@ -1175,14 +1175,40 @@ export function buildStage(
     addBoxPlatform('dd_main_1', 0, 0, -34, 24, 2, 56, 0xfef2f2, { tex: gridTex, repeat: [6, 12], railSides: true });
     addBoxPlatform('dd_main_2', 0, 0, -92, 20, 2, 60, 0xf0f9ff, { tex: gridTex, repeat: [5, 13], railSides: true });
 
-    // 6 Door Rows: narrowing from 6 doors down to 3 doors
-    const rowSpecs: { z: number; count: number; deckW: number; realCount: number; color: number }[] = [
-      { z: -18, count: 6, deckW: 22.8, realCount: 3, color: 0xf43f5e },
-      { z: -38, count: 5, deckW: 21.5, realCount: 2, color: 0xf97316 },
-      { z: -58, count: 5, deckW: 21.5, realCount: 2, color: 0xec4899 },
-      { z: -78, count: 4, deckW: 18.8, realCount: 2, color: 0x8b5cf6 },
-      { z: -98, count: 4, deckW: 18.8, realCount: 2, color: 0x0ea5e9 },
-      { z: -116, count: 3, deckW: 16.5, realCount: 1, color: 0x10b981 },
+    // Continuous tall stadium side barrier walls along the Door Dash track so players cannot step around walls
+    const sideWallMat = new THREE.MeshStandardMaterial({
+      color: 0x334155,
+      roughness: 0.42,
+      metalness: 0.25,
+    });
+    const sideWallTopMat = new THREE.MeshStandardMaterial({
+      color: 0xf43f5e,
+      roughness: 0.35,
+      metalness: 0.15,
+    });
+    for (const [segZ, segD, halfW] of [
+      [-34, 56, 12.15],
+      [-92, 60, 10.15],
+    ] as const) {
+      for (const side of [-1, 1]) {
+        const wall = new THREE.Mesh(new THREE.BoxGeometry(0.6, 4.8, segD), sideWallMat);
+        wall.position.set(side * halfW, 2.4, segZ);
+        wall.receiveShadow = true;
+        group.add(wall);
+        const cap = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.45, segD), sideWallTopMat);
+        cap.position.set(side * halfW, 4.95, segZ);
+        group.add(cap);
+      }
+    }
+
+    // 6 Door Rows: sealed edge-to-edge across the entire track width (zero side bypass gaps!)
+    const rowSpecs: { z: number; count: number; deckW: number; trackW: number; realCount: number; color: number }[] = [
+      { z: -18, count: 6, deckW: 23.4, trackW: 24.4, realCount: 3, color: 0xf43f5e },
+      { z: -38, count: 5, deckW: 22.4, trackW: 24.4, realCount: 2, color: 0xf97316 },
+      { z: -58, count: 5, deckW: 22.4, trackW: 24.4, realCount: 2, color: 0xec4899 },
+      { z: -78, count: 4, deckW: 19.2, trackW: 20.4, realCount: 2, color: 0x8b5cf6 },
+      { z: -98, count: 4, deckW: 19.2, trackW: 20.4, realCount: 2, color: 0x0ea5e9 },
+      { z: -116, count: 3, deckW: 17.4, trackW: 20.4, realCount: 1, color: 0x10b981 },
     ];
 
     const pillarMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.25 });
@@ -1202,16 +1228,26 @@ export function buildStage(
       }
       const breakableSet = new Set(indices.slice(0, row.realCount));
 
-      // Header lintel above door wall
-      const lintel = new THREE.Mesh(new THREE.BoxGeometry(row.deckW + 1.2, 1.0, 1.3), topBeamMat);
-      lintel.position.set(0, doorH + 0.5, row.z);
+      // Header lintel spanning the entire track width above the door wall
+      const lintel = new THREE.Mesh(new THREE.BoxGeometry(row.trackW + 0.8, 1.1, 1.35), topBeamMat);
+      lintel.position.set(0, doorH + 0.55, row.z);
       lintel.castShadow = true;
       group.add(lintel);
+
+      // Solid Wing Walls sealing the left and right edges from the outermost doors to the stadium walls
+      const wingW = Math.max(0.6, (row.trackW - row.deckW) * 0.5 + 0.4);
+      for (const side of [-1, 1]) {
+        const wingX = side * (row.deckW * 0.5 + wingW * 0.5 - 0.15);
+        const wing = new THREE.Mesh(new THREE.BoxGeometry(wingW, doorH + 0.8, 1.25), pillarMat);
+        wing.position.set(wingX, (doorH + 0.8) / 2, row.z);
+        wing.castShadow = true;
+        group.add(wing);
+      }
 
       // Dividers between doors
       for (let p = 0; p <= row.count; p++) {
         const px = startX + p * slotW;
-        const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.55, doorH + 0.8, 1.15), pillarMat);
+        const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.58, doorH + 0.8, 1.2), pillarMat);
         pillar.position.set(px, (doorH + 0.8) / 2, row.z);
         pillar.castShadow = true;
         group.add(pillar);

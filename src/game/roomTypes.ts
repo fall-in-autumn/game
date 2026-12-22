@@ -90,6 +90,11 @@ export interface RemoteRunnerMotion {
   finishTimeMs: number | null;
 }
 
+export type RoomSyncSignal =
+  | { kind: 'round_go'; roundIdx: number }
+  | { kind: 'quiz_section_advance'; roundIdx: number; sectionIdx: number }
+  | { kind: 'quiz_section_go'; roundIdx: number; sectionIdx: number };
+
 export type ClientToServerMessage =
   | {
       type: 'room:create';

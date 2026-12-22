@@ -1,11 +1,14 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Eye,
   LogOut,
+  Trophy,
   UserMinus,
   Video,
   WifiOff,
@@ -35,6 +38,7 @@ interface GameHudProps {
   onJump: () => void;
   onDive: () => void;
   onSelectSpectateTarget?: (targetId: string) => void;
+  onCycleSpectateTarget?: (delta: number) => void;
   onAdvanceQuizSection?: () => void;
 }
 
@@ -57,10 +61,12 @@ export const GameHud: React.FC<GameHudProps> = ({
   onJump,
   onDive,
   onSelectSpectateTarget,
+  onCycleSpectateTarget,
 }) => {
   const stageMeta = STAGE_MAP[hud.stageId];
   const joyBaseRef = useRef<HTMLDivElement | null>(null);
   const joyActiveRef = useRef(false);
+  const [rankingCollapsed, setRankingCollapsed] = useState(false);
 
   const handleJoyStart = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -98,13 +104,37 @@ export const GameHud: React.FC<GameHudProps> = ({
     (hud.phase === 'playing' && (hud.playerFinished || hud.playerEliminated));
 
   const cycleSpectateTarget = (delta: number) => {
+    if (onCycleSpectateTarget) {
+      onCycleSpectateTarget(delta);
+      return;
+    }
     if (!onSelectSpectateTarget) return;
-    const ids = ['overview', ...hud.spectatorTargets.map((t) => t.id)];
+    const aliveIds = hud.spectatorTargets.filter((t) => !t.eliminated).map((t) => t.id);
+    const ids = ['overview', ...aliveIds];
     if (ids.length <= 1) return;
     const curIdx = ids.indexOf(hud.spectateTargetId);
     const nextIdx = (curIdx < 0 ? 0 : curIdx + delta + ids.length) % ids.length;
     onSelectSpectateTarget(ids[nextIdx]);
   };
+
+  const spectatedTarget =
+    hud.spectateTargetId === 'overview'
+      ? null
+      : hud.spectatorTargets.find((t) => t.id === hud.spectateTargetId) || null;
+  const spectatedRankEntry = spectatedTarget
+    ? hud.liveRankings.find((r) => r.id === spectatedTarget.id) || null
+    : null;
+
+  const showLiveRanking =
+    hud.liveRankings.length > 0 && (hud.phase === 'countdown' || hud.phase === 'playing');
+  const maxVisibleRanks = canSpectate ? 10 : 8;
+  const topRankings = hud.liveRankings.slice(0, maxVisibleRanks);
+  const localPlayerRankEntry = !hud.isSpectator
+    ? hud.liveRankings.find((r) => r.isPlayer) || null
+    : null;
+  const showPinnedSelf =
+    Boolean(localPlayerRankEntry) &&
+    !topRankings.some((r) => r.id === localPlayerRankEntry!.id);
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4">
@@ -279,6 +309,141 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
       </div>
 
+      {/* Left-Side Real-Time Leaderboard */}
+      {showLiveRanking && (
+        <div className="pointer-events-auto fixed left-4 top-24 z-20 w-48 sm:w-52">
+          <div className="hud-panel overflow-hidden rounded-2xl border border-white/10 shadow-xl">
+            <button
+              type="button"
+              onClick={() => setRankingCollapsed((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-white/5"
+              title={rankingCollapsed ? '실시간 순위 펼치기' : '실시간 순위 접기'}
+            >
+              <div className="flex items-center gap-1.5">
+                <Trophy className="h-3.5 w-3.5 text-amber-400" />
+                <span className="font-display text-xs font-extrabold text-white">실시간 순위</span>
+                <span className="font-mono-num text-[10px] font-semibold text-slate-400">
+                  {hud.liveRankings.length}명
+                </span>
+              </div>
+              {rankingCollapsed ? (
+                <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+              )}
+            </button>
+
+            {!rankingCollapsed && (
+              <div className="border-t border-white/10 px-2 py-1.5">
+                <div className="custom-scroll max-h-[44vh] space-y-0.5 overflow-y-auto pr-0.5">
+                  {topRankings.map((entry) => {
+                    const isSpectated = canSpectate && hud.spectateTargetId === entry.id;
+                    const rankColor =
+                      entry.rank === 1
+                        ? 'text-amber-300'
+                        : entry.rank === 2
+                          ? 'text-slate-200'
+                          : entry.rank === 3
+                            ? 'text-amber-600'
+                            : 'text-slate-400';
+                    const dotColor =
+                      entry.teamId !== null && TEAMS[entry.teamId]
+                        ? TEAMS[entry.teamId].hex
+                        : entry.bodyColor;
+                    const clickable = canSpectate && !entry.eliminated && Boolean(onSelectSpectateTarget);
+                    return (
+                      <div
+                        key={entry.id}
+                        role={clickable ? 'button' : undefined}
+                        tabIndex={clickable ? -1 : undefined}
+                        onClick={clickable ? () => onSelectSpectateTarget?.(entry.id) : undefined}
+                        className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-[11px] transition-colors ${
+                          isSpectated
+                            ? 'bg-sky-500/25 ring-1 ring-sky-400/70'
+                            : entry.isPlayer
+                              ? 'bg-amber-500/20 ring-1 ring-amber-400/50'
+                              : clickable
+                                ? 'cursor-pointer hover:bg-white/10'
+                                : ''
+                        } ${entry.eliminated ? 'opacity-45' : ''}`}
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className={`font-mono-num w-4 shrink-0 text-right font-extrabold ${rankColor}`}>
+                            {entry.rank}
+                          </span>
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/25"
+                            style={{ backgroundColor: dotColor }}
+                          />
+                          <span
+                            className={`truncate font-bold ${
+                              entry.isPlayer
+                                ? 'text-amber-200'
+                                : isSpectated
+                                  ? 'text-sky-200'
+                                  : 'text-slate-100'
+                            }`}
+                          >
+                            {entry.name}
+                          </span>
+                          {entry.isPlayer && (
+                            <span className="shrink-0 text-[9px] font-extrabold text-amber-300">나</span>
+                          )}
+                          {isSpectated && (
+                            <Eye className="h-3 w-3 shrink-0 text-sky-300" />
+                          )}
+                        </div>
+                        <span
+                          className={`font-mono-num shrink-0 text-[10px] font-bold ${
+                            entry.finished
+                              ? 'text-emerald-400'
+                              : entry.eliminated
+                                ? 'text-rose-400'
+                                : 'text-slate-300'
+                          }`}
+                        >
+                          {entry.metricText}
+                        </span>
+                      </div>
+                    );
+                  })}
+
+                  {showPinnedSelf && localPlayerRankEntry && (
+                    <>
+                      <div className="my-1 border-t border-dashed border-white/15" />
+                      <div className="flex items-center justify-between gap-1.5 rounded-lg bg-amber-500/20 px-2 py-1 text-[11px] ring-1 ring-amber-400/50">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="font-mono-num w-4 shrink-0 text-right font-extrabold text-amber-300">
+                            {localPlayerRankEntry.rank}
+                          </span>
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/25"
+                            style={{
+                              backgroundColor:
+                                localPlayerRankEntry.teamId !== null &&
+                                TEAMS[localPlayerRankEntry.teamId]
+                                  ? TEAMS[localPlayerRankEntry.teamId].hex
+                                  : localPlayerRankEntry.bodyColor,
+                            }}
+                          />
+                          <span className="truncate font-bold text-amber-200">
+                            {localPlayerRankEntry.name}
+                          </span>
+                          <span className="shrink-0 text-[9px] font-extrabold text-amber-300">나</span>
+                        </div>
+                        <span className="font-mono-num shrink-0 text-[10px] font-bold text-amber-200">
+                          {localPlayerRankEntry.metricText}
+                        </span>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Center Countdown / Status Banner */}
       <div className="flex flex-col items-center justify-center">
         {hud.phase === 'countdown' && hud.countdownValue > 0 && (
@@ -414,54 +579,121 @@ export const GameHud: React.FC<GameHudProps> = ({
 
       {/* Bottom Area: Spectator Camera Bar (Teacher OR Finished/Eliminated Player) OR Player Controls */}
       {canSpectate ? (
-        <div className="pointer-events-auto mx-auto flex w-full max-w-4xl flex-col gap-2">
-          <div className="hud-panel-strong rounded-2xl px-4 py-2.5">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
-              <div
-                className={`flex items-center gap-1.5 font-bold ${
-                  hud.isSpectator
-                    ? 'text-sky-300'
-                    : hud.playerFinished
-                      ? 'text-emerald-300'
-                      : 'text-rose-300'
-                }`}
-              >
+        <div className="pointer-events-auto mx-auto flex w-full max-w-3xl flex-col items-center gap-2">
+          {/* Prominent Current Spectated Character Nameplate + Tab Switch Control */}
+          <div className="hud-panel-strong flex w-full max-w-xl items-center justify-between gap-3 rounded-2xl border border-sky-400/35 px-4 py-2.5 shadow-2xl">
+            <button
+              type="button"
+              onClick={() => cycleSpectateTarget(-1)}
+              aria-label="이전 참가자 관전"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-slate-900/90 text-slate-200 transition-colors hover:border-amber-400 hover:text-amber-300"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+
+            <div className="flex min-w-0 flex-1 flex-col items-center text-center">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold text-sky-300">
                 <Eye className="h-3.5 w-3.5" />
-                {hud.isSpectator
-                  ? '교사 관전 시점 선택'
-                  : hud.playerFinished
-                    ? '결승 통과! 다른 참가자 관전하기'
-                    : '탈락 · 다른 참가자 관전하기'}
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="hidden text-[11px] text-slate-400 sm:inline">
-                  드래그 또는 Q·E 키로 카메라 회전
+                <span>
+                  {hud.isSpectator
+                    ? '관전 중'
+                    : hud.playerFinished
+                      ? '결승 통과 · 관전 중'
+                      : '탈락 · 관전 중'}
                 </span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => cycleSpectateTarget(-1)}
-                    aria-label="이전 참가자 관전"
-                    className="flex h-6 w-6 items-center justify-center rounded-lg border border-white/15 bg-slate-900 text-slate-200 transition-colors hover:border-amber-400 hover:text-amber-300"
-                  >
-                    <ChevronLeft className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => cycleSpectateTarget(1)}
-                    aria-label="다음 참가자 관전"
-                    className="flex h-6 w-6 items-center justify-center rounded-lg border border-white/15 bg-slate-900 text-slate-200 transition-colors hover:border-amber-400 hover:text-amber-300"
-                  >
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                {spectatedRankEntry && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono-num text-amber-300">
+                      현재 {spectatedRankEntry.rank}위
+                    </span>
+                  </>
+                )}
+              </div>
+
+              <div className="mt-0.5 flex max-w-full items-center justify-center gap-2">
+                {spectatedTarget ? (
+                  <>
+                    <span
+                      className="h-3.5 w-3.5 shrink-0 rounded-sm border border-white/30 shadow-sm"
+                      style={{
+                        backgroundColor:
+                          spectatedTarget.teamId !== null && TEAMS[spectatedTarget.teamId]
+                            ? TEAMS[spectatedTarget.teamId].hex
+                            : spectatedTarget.bodyColor,
+                      }}
+                    />
+                    <span className="font-display truncate text-lg font-black text-white">
+                      {spectatedTarget.name}
+                    </span>
+                    {spectatedTarget.teamId !== null && TEAMS[spectatedTarget.teamId] && (
+                      <span
+                        className="shrink-0 text-[11px] font-extrabold"
+                        style={{ color: TEAMS[spectatedTarget.teamId].hex }}
+                      >
+                        {TEAMS[spectatedTarget.teamId].shortName}
+                      </span>
+                    )}
+                    <span
+                      className={`shrink-0 text-[11px] font-bold ${
+                        spectatedTarget.finished
+                          ? 'text-emerald-400'
+                          : spectatedTarget.eliminated
+                            ? 'text-rose-400'
+                            : 'text-sky-300'
+                      }`}
+                    >
+                      {spectatedTarget.finished
+                        ? '완주'
+                        : spectatedTarget.eliminated
+                          ? '탈락'
+                          : spectatedRankEntry?.metricText || '레이스 중'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Video className="h-4 w-4 shrink-0 text-sky-400" />
+                    <span className="font-display text-lg font-black text-white">
+                      전체 뷰
+                    </span>
+                  </>
+                )}
+              </div>
+
+              <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-300">
+                <button
+                  type="button"
+                  onClick={() => cycleSpectateTarget(1)}
+                  className="flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/15 px-2.5 py-0.5 font-bold text-amber-200 transition-colors hover:bg-amber-500/25"
+                >
+                  <kbd className="rounded bg-slate-950/90 px-1.5 py-0.5 font-mono-num text-[10px] font-extrabold text-amber-300 ring-1 ring-amber-400/40">
+                    Tab
+                  </kbd>
+                  <span>관전 전환</span>
+                </button>
+                <span className="hidden text-slate-400 sm:inline">
+                  드래그 / Q·E 시점 회전
+                </span>
               </div>
             </div>
+
+            <button
+              type="button"
+              onClick={() => cycleSpectateTarget(1)}
+              aria-label="다음 참가자 관전"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-slate-900/90 text-slate-200 transition-colors hover:border-amber-400 hover:text-amber-300"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          </div>
+
+          {/* Quick-Pick Target Strip */}
+          <div className="hud-panel w-full rounded-2xl px-3 py-2">
             <div className="custom-scroll flex items-center gap-1.5 overflow-x-auto pb-0.5">
               <button
                 type="button"
                 onClick={() => onSelectSpectateTarget?.('overview')}
-                className={`flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
+                className={`flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
                   hud.spectateTargetId === 'overview'
                     ? 'border-sky-400 bg-sky-500 text-slate-950'
                     : 'border-white/10 bg-slate-900 text-slate-200 hover:border-white/30'
@@ -476,12 +708,13 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <button
                     key={t.id}
                     type="button"
+                    disabled={t.eliminated}
                     onClick={() => onSelectSpectateTarget?.(t.id)}
-                    className={`flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
+                    className={`flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
                       isSelected
                         ? 'border-amber-400 bg-amber-500/20 text-amber-200'
                         : 'border-white/10 bg-slate-900/90 text-slate-200 hover:border-white/30'
-                    } ${t.eliminated ? 'opacity-50' : ''}`}
+                    } ${t.eliminated ? 'cursor-not-allowed opacity-45' : ''}`}
                   >
                     <span
                       className="h-2.5 w-2.5 rounded-sm border border-white/25"
@@ -566,7 +799,7 @@ export const GameHud: React.FC<GameHudProps> = ({
       {hud.minimapCourse && (
         <div
           className={`fixed right-4 z-30 ${
-            canSpectate ? 'bottom-32 sm:bottom-28' : 'bottom-24 lg:bottom-4'
+            canSpectate ? 'bottom-44 xl:bottom-4' : 'bottom-24 lg:bottom-4'
           }`}
         >
           <Minimap

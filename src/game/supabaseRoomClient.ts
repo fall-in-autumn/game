@@ -10,6 +10,7 @@ import {
   RoomMember,
   RoomSnapshot,
   RoomStatus,
+  RoomSyncSignal,
 } from './roomTypes';
 import {
   buildPlaylist,
@@ -32,6 +33,7 @@ export interface RoomClientCallbacks {
   onAuthoritativeRoundResult: (result: AuthoritativeRoundResult) => void;
   onPodiumOpen: (room: RoomSnapshot) => void;
   onMotions: (motions: RemoteRunnerMotion[]) => void;
+  onSyncSignal?: (signal: RoomSyncSignal) => void;
   onClosed: (reason: string) => void;
   onError: (message: string) => void;
   onConnectionChange: (connected: boolean) => void;
@@ -771,6 +773,12 @@ export class SupabaseRealtimeRoomClient {
         const motion = payload as unknown as RemoteRunnerMotion;
         if (!motion.clientId || motion.clientId === nextClientId) return;
         this.callbacks.onMotions([motion]);
+      })
+      .on('broadcast', { event: 'sync_signal' }, ({ payload }) => {
+        if (myOp !== this.opSeq || !this.joinedConfirmed || !payload) return;
+        const signal = payload.signal as RoomSyncSignal | undefined;
+        if (!signal || typeof signal.kind !== 'string') return;
+        this.callbacks.onSyncSignal?.(signal);
       });
 
     let initialSubscribed = false;
@@ -1142,6 +1150,11 @@ export class SupabaseRealtimeRoomClient {
       result,
       snapshot: snap,
     });
+  }
+
+  public sendSyncSignal(signal: RoomSyncSignal): void {
+    if (!this.activeRoomCode || !this.isHost || !this.channel) return;
+    this.broadcast('sync_signal', { signal });
   }
 
   public notifyRoundFinished(_roundIdx: number): void {

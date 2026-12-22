@@ -377,6 +377,20 @@ export interface SpectatorTargetInfo {
   score: number;
 }
 
+export interface LiveRankEntry {
+  id: string;
+  rank: number;
+  name: string;
+  isPlayer: boolean;
+  isHuman: boolean;
+  bodyColor: string;
+  teamId: number | null;
+  finished: boolean;
+  eliminated: boolean;
+  metricText: string;
+  score: number;
+}
+
 export interface TeamStanding {
   teamId: number;
   name: string;
@@ -480,6 +494,7 @@ export interface HudSnapshot {
   isSpectator: boolean;
   spectateTargetId: string;
   spectatorTargets: SpectatorTargetInfo[];
+  liveRankings: LiveRankEntry[];
   quizState: QuizHudState | null;
   minimapCourse: MinimapCourseData | null;
   minimapRunners: MinimapRunnerDot[];

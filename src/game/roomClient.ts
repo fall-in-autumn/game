@@ -23,6 +23,7 @@ import {
   RoomMember,
   RoomSnapshot,
   RoomStatus,
+  RoomSyncSignal,
 } from './roomTypes';
 import {
   buildPlaylist,
@@ -50,6 +51,7 @@ export interface RoomClientCallbacks {
   onAuthoritativeRoundResult: (result: AuthoritativeRoundResult) => void;
   onPodiumOpen: (room: RoomSnapshot) => void;
   onMotions: (motions: RemoteRunnerMotion[]) => void;
+  onSyncSignal?: (signal: RoomSyncSignal) => void;
   onClosed: (reason: string) => void;
   onError: (message: string) => void;
   onConnectionChange: (connected: boolean) => void;
@@ -1527,6 +1529,10 @@ class FirestoreClassroomRoomClient {
     }
   }
 
+  public sendSyncSignal(_signal: RoomSyncSignal): void {
+    // Firestore fallback relies on wall-clock timers without extra document writes
+  }
+
   public notifyRoundFinished(_roundIdx: number): void {
     if (!this.activeRoomCode || !this.isHost) return;
     void updateDoc(doc(db, 'rooms', this.activeRoomCode), {
@@ -1611,6 +1617,10 @@ export class ClassroomRoomClient {
 
   public publishRoundResult(summary: RoundSummary): void {
     this.impl.publishRoundResult(summary);
+  }
+
+  public sendSyncSignal(signal: RoomSyncSignal): void {
+    this.impl.sendSyncSignal(signal);
   }
 
   public notifyRoundFinished(roundIdx: number): void {

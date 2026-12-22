@@ -420,6 +420,9 @@ export default function App() {
       onMotions: (motions) => {
         engineRef.current?.applyRemoteMotions(motions);
       },
+      onSyncSignal: (signal) => {
+        engineRef.current?.applyHostSyncSignal(signal);
+      },
       onClosed: (reason) => {
         roomRef.current = null;
         myClientIdRef.current = null;
@@ -468,6 +471,11 @@ export default function App() {
         onLocalMotion: (motion) => {
           if (roomRef.current) {
             roomClientRef.current?.sendMotion(motion);
+          }
+        },
+        onSyncSignal: (signal) => {
+          if (roomRef.current) {
+            roomClientRef.current?.sendSyncSignal(signal);
           }
         },
         onRoundComplete: (summary) => {
@@ -1164,6 +1172,7 @@ export default function App() {
           onJump={() => engineRef.current?.triggerPlayerJump()}
           onDive={() => engineRef.current?.triggerPlayerDive()}
           onSelectSpectateTarget={(id) => engineRef.current?.setSpectateTarget(id)}
+          onCycleSpectateTarget={(delta) => engineRef.current?.cycleSpectateTarget(delta)}
           onAdvanceQuizSection={() => engineRef.current?.advanceQuizSectionEarly()}
         />
       )}
