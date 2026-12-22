@@ -34,10 +34,15 @@ import {
   CharacterAppearance,
   COLOR_SWATCHES,
   GamePhase,
+  GraphicsQuality,
   isKnockoutMode,
   HatType,
   HudSnapshot,
   MatchConfig,
+  MinimapCircle,
+  MinimapCourseData,
+  MinimapRect,
+  MinimapRunnerDot,
   ParticipantState,
   PatternType,
   QuizHudState,
@@ -162,8 +167,22 @@ export class TumbleGameEngine {
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
+  private ambientLight: THREE.AmbientLight;
+  private hemiLight: THREE.HemisphereLight;
   private keyLight: THREE.DirectionalLight;
+  private rimLight: THREE.DirectionalLight;
+  private envTexture: THREE.Texture | null = null;
+  private graphicsQuality: GraphicsQuality = 'high';
+  private gpuMaxAnisotropy: number;
   private maxAnisotropy: number;
+  private hudSyncIntervalSec = 0.1;
+  private confettiCount = 65;
+  private targetFrameIntervalMs = 0;
+  private baseFog = { color: 0xbae6fd, near: 58, far: 210 };
+  private introDurationSec = 4.6;
+  private introTourCamCurve: THREE.CatmullRomCurve3 | null = null;
+  private introTourLookCurve: THREE.CatmullRomCurve3 | null = null;
+  private minimapCourse: MinimapCourseData | null = null;
 
   private frameId = 0;
   private disposed = false;
@@ -180,6 +199,7 @@ export class TumbleGameEngine {
   private confetti: ConfettiPiece[] = [];
   private shockwaves: ShockwaveFx[] = [];
   private wardrobePreviewActive = false;
+  private wardrobePreviewProfile: { appearance: CharacterAppearance; name: string } | null = null;
 
   // Podium showcase rigs
   private lobbyBuddyRigs: { rig: CharacterRig; baseX: number; baseZ: number; phase: number }[] = [];
@@ -250,27 +270,27 @@ export class TumbleGameEngine {
     container: HTMLElement,
     initialAppearance: CharacterAppearance,
     displayName: string,
-    callbacks: EngineCallbacks
+    callbacks: EngineCallbacks,
+    initialQuality: GraphicsQuality = 'high'
   ) {
     this.container = container;
     this.playerAppearance = { ...initialAppearance };
     this.playerDisplayName = displayName;
     this.callbacks = callbacks;
     this.isSoftwareGl = detectSoftwareGl();
+    this.graphicsQuality = initialQuality;
 
     // Renderer
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
-      powerPreference: 'high-performance',
+      antialias: !this.isSoftwareGl && initialQuality !== 'low',
+      powerPreference: initialQuality === 'low' ? 'low-power' : 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
-    this.maxAnisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    this.gpuMaxAnisotropy = Math.max(1, this.renderer.capabilities.getMaxAnisotropy());
+    this.maxAnisotropy = Math.min(8, this.gpuMaxAnisotropy);
     container.appendChild(this.renderer.domElement);
 
     // Scene + PBR Studio Environment
@@ -279,7 +299,7 @@ export class TumbleGameEngine {
     this.scene.fog = new THREE.Fog(0xbae6fd, 55, 190);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.envTexture = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
     // Camera
@@ -287,10 +307,13 @@ export class TumbleGameEngine {
     this.camera = new THREE.PerspectiveCamera(56, aspect, 0.1, 320);
     this.camera.position.set(0, 4.5, 10);
 
-    // Balanced Warm Key + Cool Hemisphere Fill + Rim Light
-    const hemi = new THREE.HemisphereLight(0xe0f2fe, 0x94a3b8, 0.85);
-    hemi.position.set(0, 60, 0);
-    this.scene.add(hemi);
+    // Balanced Warm Key + Cool Hemisphere Fill + Rim Light + Low-Spec Ambient Fill
+    this.ambientLight = new THREE.AmbientLight(0xffffff, 0);
+    this.scene.add(this.ambientLight);
+
+    this.hemiLight = new THREE.HemisphereLight(0xe0f2fe, 0x94a3b8, 0.85);
+    this.hemiLight.position.set(0, 60, 0);
+    this.scene.add(this.hemiLight);
 
     this.keyLight = new THREE.DirectionalLight(0xfffbeb, 1.45);
     this.keyLight.position.set(28, 52, 26);
@@ -308,13 +331,14 @@ export class TumbleGameEngine {
     this.scene.add(this.keyLight);
     this.scene.add(this.keyLight.target);
 
-    const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.55);
-    rimLight.position.set(-24, 18, -32);
-    this.scene.add(rimLight);
+    this.rimLight = new THREE.DirectionalLight(0x93c5fd, 0.55);
+    this.rimLight.position.set(-24, 18, -32);
+    this.scene.add(this.rimLight);
 
     this.scene.add(this.runnersGroup);
     this.scene.add(this.fxGroup);
 
+    this.applyGraphicsQuality(initialQuality, false);
     this.setupListeners();
     this.enterLobby();
 
@@ -324,6 +348,199 @@ export class TumbleGameEngine {
 
     this.lastTimeMs = performance.now();
     this.scheduleNextTick();
+  }
+
+  private shadowsEnabled(): boolean {
+    return !this.isSoftwareGl && this.graphicsQuality !== 'low';
+  }
+
+  private getOrCreateLowMaterial(mat: THREE.Material): THREE.Material {
+    if (mat.userData?.__keepMat) return mat;
+    if (
+      !(mat instanceof THREE.MeshStandardMaterial) &&
+      !(mat instanceof THREE.MeshPhysicalMaterial)
+    ) {
+      return mat;
+    }
+    if (mat.userData.__lowMat instanceof THREE.MeshLambertMaterial) {
+      return mat.userData.__lowMat;
+    }
+    const lowMat = new THREE.MeshLambertMaterial({
+      color: mat.color.clone(),
+      map: mat.map,
+      emissive: mat.emissive.clone(),
+      emissiveIntensity: mat.emissiveIntensity,
+      transparent: mat.transparent,
+      opacity: mat.opacity,
+      side: mat.side,
+      alphaTest: mat.alphaTest,
+      vertexColors: mat.vertexColors,
+      depthWrite: mat.depthWrite,
+      polygonOffset: mat.polygonOffset,
+      polygonOffsetFactor: mat.polygonOffsetFactor,
+      polygonOffsetUnits: mat.polygonOffsetUnits,
+    });
+    lowMat.userData.__isGeneratedLowMat = true;
+    mat.userData.__lowMat = lowMat;
+    return lowMat;
+  }
+
+  private disposeLowMaterialsInTree(root: THREE.Object3D): void {
+    const disposed = new Set<THREE.Material>();
+    root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const hiMat = mesh.userData.__hiMat as THREE.Material | THREE.Material[] | undefined;
+      if (hiMat) {
+        mesh.material = hiMat;
+        delete mesh.userData.__hiMat;
+      }
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        const cached = m?.userData?.__lowMat as THREE.Material | undefined;
+        if (cached && !disposed.has(cached)) {
+          cached.dispose();
+          disposed.add(cached);
+          delete m.userData.__lowMat;
+        }
+      }
+    });
+  }
+
+  private applyQualityToObjectTree(root: THREE.Object3D): void {
+    const isLow = this.graphicsQuality === 'low';
+    const shadows = this.shadowsEnabled();
+    root.traverse((obj) => {
+      if (obj.userData?.isDecor) {
+        obj.visible = !isLow;
+      }
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.material) return;
+      if (mesh.parent === this.runnersGroup || this.isDescendantOf(mesh, this.runnersGroup)) {
+        mesh.castShadow = shadows;
+      }
+      if (isLow) {
+        if (!mesh.userData.__hiMat) {
+          mesh.userData.__hiMat = mesh.material;
+        }
+        const src = mesh.userData.__hiMat as THREE.Material | THREE.Material[];
+        mesh.material = Array.isArray(src)
+          ? src.map((m) => this.getOrCreateLowMaterial(m))
+          : this.getOrCreateLowMaterial(src);
+      } else if (mesh.userData.__hiMat) {
+        mesh.material = mesh.userData.__hiMat as THREE.Material | THREE.Material[];
+      }
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of mats) {
+        mat.needsUpdate = true;
+      }
+    });
+  }
+
+  private isDescendantOf(node: THREE.Object3D, ancestor: THREE.Object3D): boolean {
+    let cur = node.parent;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+
+  private applySceneFog(color: number, near: number, far: number): void {
+    this.baseFog = { color, near, far };
+    const scale =
+      this.graphicsQuality === 'low' ? 0.78 : this.graphicsQuality === 'medium' ? 0.92 : 1.0;
+    this.scene.fog = new THREE.Fog(color, near * scale, far * scale);
+  }
+
+  public setGraphicsQuality(quality: GraphicsQuality): void {
+    if (this.disposed) return;
+    this.applyGraphicsQuality(quality, true);
+  }
+
+  private applyGraphicsQuality(quality: GraphicsQuality, refreshScene: boolean): void {
+    this.graphicsQuality = quality;
+    const dpr = window.devicePixelRatio || 1;
+    const shadows = !this.isSoftwareGl && quality !== 'low';
+
+    if (quality === 'low') {
+      // True Chromebook low-spec mode: 58% resolution, Lambert shaders, no shadows/IBL/decor, 30 FPS pacing, bright vivid colors
+      this.renderer.setPixelRatio(Math.min(dpr, 0.58));
+      this.renderer.shadowMap.enabled = false;
+      this.keyLight.castShadow = false;
+      if (this.keyLight.shadow.map) {
+        this.keyLight.shadow.map.dispose();
+        this.keyLight.shadow.map = null;
+      }
+      this.scene.environment = null;
+      this.ambientLight.intensity = 0.62;
+      this.hemiLight.intensity = 0.96;
+      this.keyLight.intensity = 1.12;
+      this.rimLight.visible = false;
+      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      this.renderer.toneMappingExposure = 1.08;
+      this.camera.far = this.phase === 'intro' ? 250 : 165;
+      this.maxAnisotropy = 1;
+      this.hudSyncIntervalSec = 0.2;
+      this.confettiCount = 16;
+      this.targetFrameIntervalMs = 32;
+    } else if (quality === 'medium') {
+      this.renderer.setPixelRatio(Math.min(dpr, 1.0));
+      this.renderer.shadowMap.enabled = shadows;
+      this.renderer.shadowMap.type = THREE.BasicShadowMap;
+      this.keyLight.castShadow = shadows;
+      if (this.keyLight.shadow.mapSize.x !== 512) {
+        this.keyLight.shadow.map?.dispose();
+        this.keyLight.shadow.map = null;
+        this.keyLight.shadow.mapSize.set(512, 512);
+      }
+      this.scene.environment = this.envTexture;
+      this.ambientLight.intensity = 0;
+      this.hemiLight.intensity = 0.85;
+      this.keyLight.intensity = 1.45;
+      this.rimLight.visible = true;
+      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      this.renderer.toneMappingExposure = 1.08;
+      this.camera.far = 250;
+      this.maxAnisotropy = Math.min(4, this.gpuMaxAnisotropy);
+      this.hudSyncIntervalSec = 0.14;
+      this.confettiCount = 36;
+      this.targetFrameIntervalMs = 0;
+    } else {
+      this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(dpr, 2));
+      this.renderer.shadowMap.enabled = shadows;
+      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.keyLight.castShadow = shadows;
+      if (this.keyLight.shadow.mapSize.x !== 1024) {
+        this.keyLight.shadow.map?.dispose();
+        this.keyLight.shadow.map = null;
+        this.keyLight.shadow.mapSize.set(1024, 1024);
+      }
+      this.scene.environment = this.envTexture;
+      this.ambientLight.intensity = 0;
+      this.hemiLight.intensity = 0.85;
+      this.keyLight.intensity = 1.45;
+      this.rimLight.visible = true;
+      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      this.renderer.toneMappingExposure = 1.08;
+      this.camera.far = 320;
+      this.maxAnisotropy = Math.min(8, this.gpuMaxAnisotropy);
+      this.hudSyncIntervalSec = 0.1;
+      this.confettiCount = 65;
+      this.targetFrameIntervalMs = 0;
+    }
+
+    this.camera.updateProjectionMatrix();
+    this.applySceneFog(this.baseFog.color, this.baseFog.near, this.baseFog.far);
+
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.renderer.setSize(w, h);
+    this.renderer.shadowMap.needsUpdate = true;
+
+    if (refreshScene) {
+      this.applyQualityToObjectTree(this.scene);
+    }
   }
 
   private setupListeners(): void {
@@ -406,6 +623,30 @@ export class TumbleGameEngine {
 
   public setWardrobePreview(active: boolean): void {
     this.wardrobePreviewActive = active;
+    if (!active && this.wardrobePreviewProfile) {
+      this.wardrobePreviewProfile = null;
+      if (this.phase === 'lobby') {
+        this.syncPlazaRunners();
+      }
+    }
+  }
+
+  public setWardrobePreviewProfile(
+    appearance: CharacterAppearance | null,
+    displayName?: string
+  ): void {
+    if (!appearance) {
+      if (!this.wardrobePreviewProfile) return;
+      this.wardrobePreviewProfile = null;
+    } else {
+      this.wardrobePreviewProfile = {
+        appearance: { ...appearance },
+        name: (displayName ?? '').trim() || this.playerDisplayName,
+      };
+    }
+    if (this.phase === 'lobby') {
+      this.syncPlazaRunners();
+    }
   }
 
   public triggerPlayerJump(): void {
@@ -436,6 +677,13 @@ export class TumbleGameEngine {
   public updatePlayerProfile(appearance: CharacterAppearance, displayName: string): void {
     this.playerAppearance = { ...appearance };
     this.playerDisplayName = displayName || '플레이어';
+    if (this.lobbyMyClientId) {
+      const selfMember = this.lobbyMembersCache.find((m) => m.clientId === this.lobbyMyClientId);
+      if (selfMember) {
+        selfMember.appearance = { ...appearance };
+        selfMember.nickname = this.playerDisplayName;
+      }
+    }
     if (this.phase === 'lobby') {
       this.syncPlazaRunners();
     }
@@ -462,20 +710,24 @@ export class TumbleGameEngine {
 
   private clearActiveWorld(): void {
     if (this.activeStage) {
+      this.disposeLowMaterialsInTree(this.activeStage.group);
       this.scene.remove(this.activeStage.group);
       this.activeStage.dispose();
       this.activeStage = null;
     }
     if (this.lobbyPlaza) {
+      this.disposeLowMaterialsInTree(this.lobbyPlaza.group);
       this.scene.remove(this.lobbyPlaza.group);
       this.lobbyPlaza.dispose();
       this.lobbyPlaza = null;
     }
     if (this.showcaseStage) {
+      this.disposeLowMaterialsInTree(this.showcaseStage.group);
       this.scene.remove(this.showcaseStage.group);
       this.showcaseStage.dispose();
       this.showcaseStage = null;
     }
+    this.disposeLowMaterialsInTree(this.runnersGroup);
     for (const r of this.runners) {
       disposeCharacterRig(r.rig);
     }
@@ -496,6 +748,9 @@ export class TumbleGameEngine {
     this.confetti = [];
     this.shockwaves = [];
     this.runners = [];
+    this.introTourCamCurve = null;
+    this.introTourLookCurve = null;
+    this.minimapCourse = null;
   }
 
   public enterLobby(): void {
@@ -513,12 +768,13 @@ export class TumbleGameEngine {
     soundEngine.setBgmTrack('lobby');
 
     this.scene.background = new THREE.Color(0x60a5fa);
-    this.scene.fog = new THREE.Fog(0xbae6fd, 58, 210);
+    this.applySceneFog(0xbae6fd, 58, 210);
 
     this.lobbyPlaza = buildLobbyPlazaStage(this.maxAnisotropy);
     this.scene.add(this.lobbyPlaza.group);
 
     this.syncPlazaRunners();
+    this.applyQualityToObjectTree(this.scene);
 
     this.camera.position.set(0, 6.2, 14.5);
     this.camera.lookAt(0, 1.5, 0);
@@ -538,24 +794,25 @@ export class TumbleGameEngine {
     }
 
     const desired: PlazaSpec[] = [];
+    const preview = this.wardrobePreviewProfile;
     if (this.lobbyMembersCache.length > 0) {
       const selfMember = this.lobbyMembersCache.find((m) => m.clientId === this.lobbyMyClientId);
       if (selfMember) {
         desired.push({
           id: selfMember.clientId,
-          name: selfMember.nickname,
+          name: preview ? preview.name : selfMember.nickname,
           roleLabel: selfMember.role === 'teacher' ? '교사' : undefined,
           isPlayer: true,
           isRemote: false,
-          appearance: { ...selfMember.appearance },
+          appearance: preview ? { ...preview.appearance } : { ...selfMember.appearance },
         });
       } else {
         desired.push({
           id: 'local_plaza_player',
-          name: this.playerDisplayName,
+          name: preview ? preview.name : this.playerDisplayName,
           isPlayer: true,
           isRemote: false,
-          appearance: { ...this.playerAppearance },
+          appearance: preview ? { ...preview.appearance } : { ...this.playerAppearance },
         });
       }
       const others = this.lobbyMembersCache
@@ -574,10 +831,10 @@ export class TumbleGameEngine {
     } else {
       desired.push({
         id: 'local_plaza_player',
-        name: this.playerDisplayName,
+        name: preview ? preview.name : this.playerDisplayName,
         isPlayer: true,
         isRemote: false,
-        appearance: { ...this.playerAppearance },
+        appearance: preview ? { ...preview.appearance } : { ...this.playerAppearance },
       });
       for (let i = 0; i < 5; i++) {
         desired.push({
@@ -614,12 +871,13 @@ export class TumbleGameEngine {
       if (existing) {
         const prevSig = this.plazaRunnerMeta.get(spec.id);
         if (prevSig !== appearanceSig) {
+          this.disposeLowMaterialsInTree(existing.rig.root);
           this.runnersGroup.remove(existing.rig.root);
           disposeCharacterRig(existing.rig);
           const newRig = buildCharacterRig(spec.appearance, {
             isPlayer: spec.isPlayer,
             maxAnisotropy: this.maxAnisotropy,
-            castShadow: !this.isSoftwareGl,
+            castShadow: this.shadowsEnabled(),
             displayName: spec.name,
             roleLabel: spec.roleLabel,
           });
@@ -640,7 +898,7 @@ export class TumbleGameEngine {
         const rig = buildCharacterRig(spec.appearance, {
           isPlayer: spec.isPlayer,
           maxAnisotropy: this.maxAnisotropy,
-          castShadow: !this.isSoftwareGl,
+          castShadow: this.shadowsEnabled(),
           displayName: spec.name,
           roleLabel: spec.roleLabel,
         });
@@ -699,6 +957,7 @@ export class TumbleGameEngine {
     });
 
     this.runners = nextRunners;
+    this.applyQualityToObjectTree(this.runnersGroup);
   }
 
   public startTournament(config: MatchConfig): void {
@@ -707,6 +966,7 @@ export class TumbleGameEngine {
     this.isRoomHost = false;
     this.isSpectator = false;
     this.spectateTargetId = 'overview';
+    this.matchSeed = Math.floor(Math.random() * 1_000_000) + 1;
     const safeTeamCount = Math.max(2, Math.min(TEAMS.length, Math.trunc(config.teamCount || 2)));
     this.config = {
       ...config,
@@ -1146,10 +1406,11 @@ export class TumbleGameEngine {
 
     this.activeStage = buildStage(stageId, this.config.mode, this.maxAnisotropy, {
       quizItemsEnabled: this.config.quizItemsEnabled !== false,
+      seed: this.matchSeed + roundIdx * 31337,
     });
     this.scene.add(this.activeStage.group);
     this.scene.background = new THREE.Color(this.activeStage.skyTopHex);
-    this.scene.fog = new THREE.Fog(this.activeStage.skyFogHex, 60, 210);
+    this.applySceneFog(this.activeStage.skyFogHex, 60, 210);
     soundEngine.setBgmTrack('match');
 
     // Filter active non-eliminated participants
@@ -1223,6 +1484,8 @@ export class TumbleGameEngine {
         g.quizBarrierMesh.visible = true;
         g.nextWaitingPads.forEach((pad) => {
           pad.occupantId = null;
+          pad.ringMat.userData.__keepMat = true;
+          pad.coreMat.userData.__keepMat = true;
           pad.ringMat.color.setHex(0x38bdf8);
           pad.ringMat.emissive.setHex(0x0ea5e9);
           pad.coreMat.emissive.setHex(0x0284c7);
@@ -1237,7 +1500,7 @@ export class TumbleGameEngine {
         isPlayer: p.isPlayer,
         teamId: p.teamId,
         maxAnisotropy: this.maxAnisotropy,
-        castShadow: !this.isSoftwareGl,
+        castShadow: this.shadowsEnabled(),
         displayName: p.name,
       });
       rig.root.position.copy(spawn);
@@ -1280,14 +1543,276 @@ export class TumbleGameEngine {
       });
     });
 
-    // Start with 2-second flyover intro
+    // Apply current low/medium/high graphics quality (materials, decor visibility, shadows)
+    this.applyQualityToObjectTree(this.scene);
+
+    // Precompute static minimap course layout & full-course aerial intro flyover curves
+    this.minimapCourse = this.buildMinimapCourseData(this.activeStage);
+    this.buildIntroTourCurves(this.activeStage);
+
+    // Start with full-course aerial flyover preview so players see the route clearly
     this.phase = 'intro';
-    this.phaseTimer = 2.0;
+    this.phaseTimer = this.introDurationSec;
     this.lastCountdownBeep = 4;
-    this.camera.position.copy(this.activeStage.introCamStart);
-    this.camera.lookAt(this.activeStage.introCamLookAt);
+    if (this.graphicsQuality === 'low' && this.camera.far < 250) {
+      this.camera.far = 250;
+      this.camera.updateProjectionMatrix();
+    }
+    if (this.introTourCamCurve && this.introTourLookCurve) {
+      this.introTourCamCurve.getPoint(0, _camTargetPos);
+      this.introTourLookCurve.getPoint(0, _camLookTarget);
+      this.camera.position.copy(_camTargetPos);
+      this.camera.lookAt(_camLookTarget);
+    } else {
+      this.camera.position.copy(this.activeStage.introCamStart);
+      this.camera.lookAt(this.activeStage.introCamLookAt);
+    }
     this.callbacks.onPhaseChange('intro');
     this.emitHud();
+  }
+
+  private buildIntroTourCurves(stage: StageBuildResult): void {
+    const startRef = stage.spawnPoints[0] || new THREE.Vector3(0, 0.5, 4);
+    const camPts: THREE.Vector3[] = [];
+    const lookPts: THREE.Vector3[] = [];
+
+    if (stage.stageId === 'quiz_relay' && stage.quizGates.length > 0) {
+      // Sweep smoothly backward from the Finish Arch through every winding section to Stage 1 start, always looking forward (-Z)
+      this.introDurationSec = 5.4;
+      const gates = stage.quizGates;
+      const last = gates[gates.length - 1];
+      const finishZ = stage.finishZ ?? last.quizGateZ - 14;
+      camPts.push(new THREE.Vector3(last.gateCenterX + 10, last.gateY + 24, finishZ + 18));
+      lookPts.push(new THREE.Vector3(last.gateCenterX, last.gateY + 2, finishZ - 4));
+
+      const sampleIndices = [8, 6, 4, 2, 0].filter((i) => i < gates.length);
+      for (const idx of sampleIndices) {
+        const g = gates[idx];
+        const sideOffset = idx % 2 === 0 ? 11 : -11;
+        camPts.push(new THREE.Vector3(g.waitCenterX + sideOffset, g.waitY + 22, g.waitCenterZ + 14));
+        lookPts.push(new THREE.Vector3(g.gateCenterX, g.gateY + 2, g.quizGateZ));
+      }
+
+      camPts.push(new THREE.Vector3(startRef.x, startRef.y + 7.5, startRef.z + 14.5));
+      lookPts.push(new THREE.Vector3(startRef.x, startRef.y + 1.8, startRef.z - 14));
+    } else if (stage.finishZ !== null) {
+      // Linear / obstacle race courses: fly smoothly from Finish Arch along the full track back to Start Line
+      this.introDurationSec = 4.6;
+      const fz = stage.finishZ;
+      const sz = startRef.z;
+      const slices = 6;
+      for (let i = 0; i <= slices; i++) {
+        const frac = i / slices; // 0 = finish, 1 = start
+        const z = THREE.MathUtils.lerp(fz, sz, frac);
+        // Find nearby platforms around this z slice to trace elevation & lateral shifts accurately
+        let sumX = 0;
+        let sumY = 0;
+        let cnt = 0;
+        for (const p of stage.platforms) {
+          if (Math.abs(p.baseZ - z) <= Math.max(14, p.d * 0.65)) {
+            sumX += p.baseX;
+            sumY += p.baseY + p.h * 0.5;
+            cnt += 1;
+          }
+        }
+        const cx = cnt > 0 ? sumX / cnt : 0;
+        const cy = cnt > 0 ? sumY / cnt : 0;
+
+        if (i === slices) {
+          camPts.push(new THREE.Vector3(startRef.x, startRef.y + 7.2, startRef.z + 13.5));
+          lookPts.push(new THREE.Vector3(startRef.x, startRef.y + 1.6, startRef.z - 14));
+        } else {
+          const swingX = Math.sin(frac * Math.PI * 1.5) * 9.5;
+          const height = THREE.MathUtils.lerp(19, 10.5, frac);
+          camPts.push(new THREE.Vector3(cx + swingX, cy + height, z + 10));
+          lookPts.push(new THREE.Vector3(cx, cy + 1.5, z - 12));
+        }
+      }
+    } else {
+      // Arena / Survival / Crown Blitz: sweeping 270-degree aerial orbit revealing layers, sweepers & crown
+      this.introDurationSec = 4.4;
+      const center = stage.arenaCenter;
+      const r = Math.max(16, stage.arenaRadius * 1.45);
+      const startAngle = Math.atan2(startRef.x - center.x, startRef.z - center.z);
+      const steps = 6;
+      for (let i = 0; i <= steps; i++) {
+        const frac = i / steps;
+        const angle = startAngle - Math.PI * 1.45 * (1 - frac);
+        const rad = THREE.MathUtils.lerp(r * 1.18, r * 0.85, frac);
+        const height = THREE.MathUtils.lerp(24, 9.5, frac);
+        if (i === steps) {
+          const dirX = Math.sin(startAngle);
+          const dirZ = Math.cos(startAngle);
+          camPts.push(
+            new THREE.Vector3(
+              startRef.x + dirX * 11.5,
+              startRef.y + 6.8,
+              startRef.z + dirZ * 11.5
+            )
+          );
+          lookPts.push(new THREE.Vector3(center.x, center.y + 1.5, center.z));
+        } else {
+          camPts.push(
+            new THREE.Vector3(
+              center.x + Math.sin(angle) * rad,
+              center.y + height,
+              center.z + Math.cos(angle) * rad
+            )
+          );
+          const lookY = stage.crownGoal
+            ? THREE.MathUtils.lerp(stage.crownGoal.y, center.y + 1.5, frac)
+            : center.y + 1.5;
+          lookPts.push(new THREE.Vector3(center.x, lookY, center.z));
+        }
+      }
+    }
+
+    this.introTourCamCurve = new THREE.CatmullRomCurve3(camPts);
+    this.introTourLookCurve = new THREE.CatmullRomCurve3(lookPts);
+  }
+
+  private buildMinimapCourseData(stage: StageBuildResult): MinimapCourseData {
+    const rects: MinimapRect[] = [];
+    const circles: MinimapCircle[] = [];
+    const routePoints: { x: number; z: number }[] = [];
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+
+    const expand = (x: number, z: number, rx = 2, rz = 2) => {
+      if (x - rx < minX) minX = x - rx;
+      if (x + rx > maxX) maxX = x + rx;
+      if (z - rz < minZ) minZ = z - rz;
+      if (z + rz > maxZ) maxZ = z + rz;
+    };
+
+    for (const p of stage.platforms) {
+      let kind: MinimapRect['kind'] = 'normal';
+      if (stage.finishZ !== null && p.baseZ <= stage.finishZ + 4) {
+        kind = 'finish';
+      } else if (p.conveyorZ && p.conveyorZ < 0) {
+        kind = 'boost';
+      } else if ((p.conveyorZ && p.conveyorZ > 0) || p.falling) {
+        kind = 'hazard';
+      } else if (p.movingX) {
+        kind = 'moving';
+      } else if (
+        stage.stageId === 'quiz_relay' &&
+        stage.quizGates.some(
+          (g) =>
+            Math.abs(p.baseZ - g.waitCenterZ) < g.plazaHalfD + 1.5 &&
+            Math.abs(p.baseX - g.waitCenterX) < g.plazaHalfW + 1.5
+        )
+      ) {
+        kind = 'wait';
+      }
+      rects.push({ x: p.baseX, z: p.baseZ, w: p.w, d: p.d, kind });
+      expand(p.baseX, p.baseZ, p.w * 0.5, p.d * 0.5);
+    }
+
+    for (const s of stage.seesaws) {
+      rects.push({ x: s.x, z: s.z, w: s.w, d: s.d, kind: 'moving' });
+      expand(s.x, s.z, s.w * 0.5, s.d * 0.5);
+    }
+
+    for (const tt of stage.turntables) {
+      circles.push({ x: tt.x, z: tt.z, r: tt.radius, kind: 'turntable' });
+      expand(tt.x, tt.z, tt.radius, tt.radius);
+    }
+
+    // For hex_drop, draw top-layer tiles so minimap is clean and super fast
+    for (const h of stage.hexTiles) {
+      if (h.layer !== 0) continue;
+      circles.push({ x: h.x, z: h.z, r: h.radius, kind: 'hex' });
+      expand(h.x, h.z, h.radius, h.radius);
+    }
+
+    // For tip_toe, draw puzzle tiles uniformly (without spoiling safe path!)
+    for (const tile of stage.tipToeTiles) {
+      rects.push({ x: tile.x, z: tile.z, w: tile.w, d: tile.d, kind: 'moving' });
+      expand(tile.x, tile.z, tile.w * 0.5, tile.d * 0.5);
+    }
+
+    // For door_dash, draw thin wall lines for each door row
+    if (stage.doors.length > 0) {
+      const seenRows = new Set<number>();
+      for (const door of stage.doors) {
+        if (seenRows.has(door.row)) continue;
+        seenRows.add(door.row);
+        rects.push({ x: 0, z: door.z, w: 20, d: 1.4, kind: 'hazard' });
+      }
+    }
+
+    if (stage.stageId === 'quiz_relay' && stage.quizGates.length > 0) {
+      const start = stage.spawnPoints[0] || new THREE.Vector3(0, 0, 2);
+      routePoints.push({ x: start.x, z: start.z });
+      for (const g of stage.quizGates) {
+        for (const wp of g.waypoints) {
+          routePoints.push({ x: wp.x, z: wp.z });
+          expand(wp.x, wp.z, 4, 4);
+        }
+        routePoints.push({ x: g.gateCenterX, z: g.quizGateZ });
+        routePoints.push({ x: g.nextWaitCenterX, z: g.nextWaitCenterZ });
+        expand(g.nextWaitCenterX, g.nextWaitCenterZ, g.plazaHalfW, g.plazaHalfD);
+        // Show waiting plaza pads on minimap (sample if dense)
+        for (let i = 0; i < g.nextWaitingPads.length; i += 2) {
+          const pad = g.nextWaitingPads[i];
+          circles.push({ x: pad.x, z: pad.z, r: pad.radius, kind: 'pad' });
+        }
+      }
+    } else if (stage.finishZ !== null) {
+      const start = stage.spawnPoints[0] || new THREE.Vector3(0, 0, 4);
+      routePoints.push({ x: start.x, z: start.z });
+      const navNodes: { x: number; z: number }[] = [
+        ...stage.platforms.map((p) => ({ x: p.baseX, z: p.baseZ })),
+        ...stage.turntables.map((t) => ({ x: t.x, z: t.z })),
+      ].sort((a, b) => b.z - a.z);
+      let lastZ = start.z;
+      for (const n of navNodes) {
+        if (lastZ - n.z >= 14) {
+          routePoints.push({ x: n.x, z: n.z });
+          lastZ = n.z;
+        }
+      }
+      routePoints.push({ x: 0, z: stage.finishZ });
+    }
+
+    let finishLine: { x: number; z: number; w: number } | null = null;
+    if (stage.finishZ !== null) {
+      const lastGate = stage.quizGates[stage.quizGates.length - 1];
+      const fx = lastGate ? lastGate.gateCenterX : 0;
+      finishLine = { x: fx, z: stage.finishZ, w: 20 };
+      expand(fx, stage.finishZ, 12, 4);
+    }
+
+    const crownPoint = stage.crownGoal
+      ? { x: stage.crownGoal.x, z: stage.crownGoal.z }
+      : null;
+    if (crownPoint) {
+      expand(crownPoint.x, crownPoint.z, 6, 6);
+    }
+
+    if (!Number.isFinite(minX)) {
+      minX = -25;
+      maxX = 25;
+      minZ = -25;
+      maxZ = 25;
+    }
+
+    return {
+      stageId: stage.stageId,
+      minX: minX - 6,
+      maxX: maxX + 6,
+      minZ: minZ - 6,
+      maxZ: maxZ + 6,
+      rects,
+      circles,
+      routePoints,
+      finishLine,
+      crownPoint,
+    };
   }
 
   public submitQuizAnswer(payload: {
@@ -1620,7 +2145,7 @@ export class TumbleGameEngine {
     this.callbacks.onPhaseChange('podium');
     soundEngine.setBgmTrack('podium');
     this.scene.background = new THREE.Color(0x60a5fa);
-    this.scene.fog = new THREE.Fog(0xbfdbfe, 45, 160);
+    this.applySceneFog(0xbfdbfe, 45, 160);
 
     this.showcaseStage = buildShowcaseStage(this.maxAnisotropy);
     this.scene.add(this.showcaseStage.group);
@@ -1649,7 +2174,7 @@ export class TumbleGameEngine {
           isPlayer: false,
           teamId: p.teamId,
           maxAnisotropy: this.maxAnisotropy,
-          castShadow: !this.isSoftwareGl,
+          castShadow: this.shadowsEnabled(),
           displayName: p.name,
           roleLabel: `${idx + 1}위`,
         }
@@ -1664,7 +2189,7 @@ export class TumbleGameEngine {
     // Celebratory 3D Confetti
     const confettiColors = [0xf59e0b, 0x38bdf8, 0xf43f5e, 0x10b981, 0xa855f7, 0xfef08a];
     const confGeo = new THREE.BoxGeometry(0.18, 0.04, 0.28);
-    for (let i = 0; i < 65; i++) {
+    for (let i = 0; i < this.confettiCount; i++) {
       const mat = new THREE.MeshStandardMaterial({
         color: confettiColors[i % confettiColors.length],
         roughness: 0.35,
@@ -1680,6 +2205,7 @@ export class TumbleGameEngine {
       });
     }
 
+    this.applyQualityToObjectTree(this.scene);
     this.camera.position.set(0, 4.4, 7.6);
     this.camera.lookAt(0, 2.0, -3.5);
     this.emitHud();
@@ -1736,7 +2262,12 @@ export class TumbleGameEngine {
   private tick(): void {
     if (this.disposed) return;
     const now = performance.now();
-    const rawDt = (now - this.lastTimeMs) / 1000;
+    const elapsedMs = now - this.lastTimeMs;
+    if (!this.isSoftwareGl && this.targetFrameIntervalMs > 0 && elapsedMs < this.targetFrameIntervalMs - 1) {
+      this.scheduleNextTick();
+      return;
+    }
+    const rawDt = elapsedMs / 1000;
     this.lastTimeMs = now;
     const dt = Math.min(0.05, Math.max(0.001, rawDt));
     this.elapsed += dt;
@@ -1765,7 +2296,7 @@ export class TumbleGameEngine {
     this.renderer.render(this.scene, this.camera);
 
     this.hudSyncTimer += dt;
-    if (this.hudSyncTimer >= 0.1) {
+    if (this.hudSyncTimer >= this.hudSyncIntervalSec) {
       this.hudSyncTimer = 0;
       this.emitHud();
     }
@@ -2183,15 +2714,30 @@ export class TumbleGameEngine {
     if (!this.activeStage) return;
     this.phaseTimer -= dt;
     this.updateStageObstacles(dt, false);
-    const t = 1 - Math.max(0, this.phaseTimer) / 2.0;
+    const t = Math.max(0, Math.min(1, 1 - Math.max(0, this.phaseTimer) / this.introDurationSec));
     const smooth = t * t * (3 - 2 * t);
-    this.camera.position.lerpVectors(this.activeStage.introCamStart, this.activeStage.introCamEnd, smooth);
-    this.camera.lookAt(this.activeStage.introCamLookAt);
+    if (this.introTourCamCurve && this.introTourLookCurve) {
+      this.introTourCamCurve.getPoint(smooth, _camTargetPos);
+      this.introTourLookCurve.getPoint(smooth, _camLookTarget);
+      this.camera.position.copy(_camTargetPos);
+      this.camera.lookAt(_camLookTarget);
+    } else {
+      this.camera.position.lerpVectors(
+        this.activeStage.introCamStart,
+        this.activeStage.introCamEnd,
+        smooth
+      );
+      this.camera.lookAt(this.activeStage.introCamLookAt);
+    }
 
     if (this.phaseTimer <= 0) {
       this.phase = 'countdown';
       this.phaseTimer = 3.0;
       this.lastCountdownBeep = 4;
+      if (this.graphicsQuality === 'low') {
+        this.camera.far = 165;
+        this.camera.updateProjectionMatrix();
+      }
       this.callbacks.onPhaseChange('countdown');
       this.emitHud();
     }
@@ -2352,6 +2898,87 @@ export class TumbleGameEngine {
       }
       if (dirtyMatrix) stage.hexMesh.instanceMatrix.needsUpdate = true;
       if (dirtyColor && stage.hexMesh.instanceColor) stage.hexMesh.instanceColor.needsUpdate = true;
+    }
+
+    // Breakable Doors flying animation (Door Dash)
+    if (stage.doors.length > 0) {
+      for (const door of stage.doors) {
+        if (!door.broken || !door.mesh.visible) continue;
+        door.breakTimer += dt;
+        door.velY -= 24 * dt;
+        door.mesh.position.x += door.velX * dt;
+        door.mesh.position.y += door.velY * dt;
+        door.mesh.position.z += door.velZ * dt;
+        door.mesh.rotation.x += door.rotSpeedX * dt;
+        door.mesh.rotation.z += door.rotSpeedZ * dt;
+        if (door.breakTimer > 1.45) {
+          door.mesh.visible = false;
+        }
+      }
+    }
+
+    // Tip Toe puzzle tiles shake / drop / respawn
+    if (stage.tipToeTiles.length > 0 && activePlay) {
+      for (const tile of stage.tipToeTiles) {
+        if (tile.state === 'shaking') {
+          tile.timer -= dt;
+          tile.mesh.position.x = tile.x + Math.sin(this.elapsed * 55) * 0.14;
+          tile.mesh.position.y = -0.425 - (0.16 - Math.max(0, tile.timer)) * 1.4;
+          if (tile.timer <= 0) {
+            tile.state = 'gone';
+            tile.timer = 3.4;
+            tile.mesh.visible = false;
+            tile.mesh.position.set(tile.x, -0.425, tile.z);
+          }
+        } else if (tile.state === 'gone') {
+          tile.timer -= dt;
+          if (tile.timer <= 0) {
+            tile.state = 'solid';
+            tile.mesh.visible = true;
+            const baseHex = (tile.row + tile.col) % 2 === 0 ? 0xfbbf24 : 0xf59e0b;
+            tile.material.color.setHex(baseHex);
+            tile.material.emissive.setHex(0x000000);
+            tile.material.emissiveIntensity = 0;
+            const lowMat = tile.mesh.userData.__lowMat as THREE.MeshLambertMaterial | undefined;
+            if (lowMat) {
+              lowMat.color.setHex(baseHex);
+              lowMat.emissive.setHex(0x000000);
+            }
+          }
+        }
+      }
+    }
+
+    // Rolling Snowballs cascading down slopes (Tundra Run)
+    if (stage.rollingHazards.length > 0) {
+      for (const rh of stage.rollingHazards) {
+        const spanZ = Math.abs(rh.endZ - rh.startZ);
+        const cycleDist = spanZ + 12;
+        const progress = ((this.elapsed * rh.speed + rh.phase * cycleDist) % cycleDist) / spanZ;
+        if (progress <= 1.0) {
+          rh.z = THREE.MathUtils.lerp(rh.startZ, rh.endZ, progress);
+          rh.y = THREE.MathUtils.lerp(rh.startY, rh.endY, progress) + rh.radius * 0.92;
+          rh.mesh.visible = true;
+          rh.mesh.position.set(rh.x, rh.y, rh.z);
+          rh.mesh.rotation.x += (rh.speed / rh.radius) * dt;
+        } else {
+          rh.z = rh.startZ - 20;
+          rh.y = -100;
+          rh.mesh.visible = false;
+        }
+      }
+    }
+
+    // Rising Neon Pink Slime (Slime Climb)
+    if (stage.slimeHazard) {
+      if (activePlay) {
+        stage.slimeHazard.y = Math.min(
+          stage.slimeHazard.maxY,
+          stage.slimeHazard.y + stage.slimeHazard.riseSpeed * dt
+        );
+      }
+      stage.slimeHazard.mesh.position.y =
+        stage.slimeHazard.y - 0.7 + Math.sin(this.elapsed * 2.4) * 0.12;
     }
 
     // Collectible Rings & Crown rotation + respawning
@@ -2636,23 +3263,27 @@ export class TumbleGameEngine {
         }
       }
 
-      // Fall-out handling
-      if (runner.pos.y < stage.killY) {
-        if (stageMeta.category === 'survival') {
-          // Eliminated in Survival!
+      // Fall-out & Rising Slime handling
+      const hitSlime = stage.slimeHazard !== null && runner.pos.y < stage.slimeHazard.y + 0.45;
+      if (runner.pos.y < stage.killY || hitSlime) {
+        const cp = stage.checkpoints[runner.checkpointIdx] || { x: 0, y: 1, z: 2 };
+        const cpSubmerged = stage.slimeHazard !== null && cp.y <= stage.slimeHazard.y + 0.5;
+        if (stageMeta.category === 'survival' || (hitSlime && cpSubmerged)) {
+          // Eliminated in Survival or swallowed by rising Slime!
           runner.state.eliminated = true;
           runner.rig.root.visible = false;
           if (runner.state.isPlayer) {
             soundEngine.playEliminate();
             this.spectateTargetId = this.pickDefaultSpectateTarget(runner.state.id);
-            this.statusBanner = '탈락! 다른 참가자를 관전할 수 있습니다';
+            this.statusBanner = hitSlime
+              ? '슬라임에 빠져 탈락! 다른 참가자를 관전할 수 있습니다'
+              : '탈락! 다른 참가자를 관전할 수 있습니다';
             this.statusBannerTimer = 2.8;
             this.flushLocalMotion();
             this.emitHud();
           }
         } else {
-          // Respawn at last checkpoint in Race, Crown Blitz, or Quiz Relay
-          const cp = stage.checkpoints[runner.checkpointIdx] || { x: 0, y: 1, z: 2 };
+          // Respawn at last safe checkpoint in Race, Crown Blitz, or Quiz Relay
           runner.pos.set(cp.x + (Math.random() - 0.5) * 4.5, cp.y + 2.5, cp.z);
           runner.vel.set(0, 0, 0);
           runner.tumbleTimer = 0;
@@ -2866,6 +3497,52 @@ export class TumbleGameEngine {
         }
       }
     }
+
+    // 5. Tip Toe Puzzle Tiles
+    if (stage.tipToeTiles.length > 0) {
+      for (const tile of stage.tipToeTiles) {
+        if (tile.state === 'gone') continue;
+        if (Math.abs(runner.pos.y - tile.y) > 1.35) continue;
+        const halfW = tile.w * 0.5 + 0.34;
+        const halfD = tile.d * 0.5 + 0.34;
+        if (
+          Math.abs(runner.pos.x - tile.x) <= halfW &&
+          Math.abs(runner.pos.z - tile.z) <= halfD
+        ) {
+          if (runner.vel.y <= 0.8 && prevY >= tile.y - 0.78 && runner.pos.y <= tile.y + 0.16) {
+            runner.pos.y = tile.y;
+            runner.vel.y = 0;
+            runner.grounded = true;
+            if (tile.safe) {
+              if (!tile.discovered) {
+                tile.discovered = true;
+                tile.material.color.setHex(0x34d399);
+                tile.material.emissive.setHex(0x059669);
+                tile.material.emissiveIntensity = 0.45;
+                const lowMat = tile.mesh.userData.__lowMat as THREE.MeshLambertMaterial | undefined;
+                if (lowMat) {
+                  lowMat.color.setHex(0x34d399);
+                  lowMat.emissive.setHex(0x047857);
+                }
+              }
+            } else if (tile.state === 'solid') {
+              tile.state = 'shaking';
+              tile.timer = 0.16;
+              tile.material.color.setHex(0xf43f5e);
+              tile.material.emissive.setHex(0xe11d48);
+              tile.material.emissiveIntensity = 0.55;
+              const lowMat = tile.mesh.userData.__lowMat as THREE.MeshLambertMaterial | undefined;
+              if (lowMat) {
+                lowMat.color.setHex(0xf43f5e);
+                lowMat.emissive.setHex(0xbe123c);
+              }
+              if (runner.state.isPlayer) soundEngine.playTileCrack();
+            }
+            return;
+          }
+        }
+      }
+    }
   }
 
   private updateRunnerBuffVisuals(runner: RunnerEntity): void {
@@ -3067,6 +3744,67 @@ export class TumbleGameEngine {
           runner.tumbleTimer = 0.4;
         }
         if (runner.state.isPlayer) soundEngine.playBounce();
+      }
+    }
+
+    // 4. Breakable & Solid Doors (Door Dash)
+    if (stage.doors.length > 0) {
+      for (const door of stage.doors) {
+        if (door.broken) continue;
+        if (runner.pos.y > door.y + door.h + 0.2 || runner.pos.y + 1.5 < door.y) continue;
+        const halfW = door.w * 0.5 + 0.42;
+        const halfD = door.d * 0.5 + 0.46;
+        if (
+          Math.abs(runner.pos.x - door.x) < halfW &&
+          Math.abs(runner.pos.z - door.z) < halfD
+        ) {
+          if (door.breakable) {
+            door.broken = true;
+            door.breakTimer = 0;
+            door.velX = (runner.pos.x - door.x) * 2.5 + (Math.random() - 0.5) * 3.0;
+            door.velY = 6.2;
+            door.velZ = -17.5;
+            door.rotSpeedX = -6.5;
+            door.rotSpeedZ = (Math.random() - 0.5) * 5.0;
+            if (runner.state.isPlayer) soundEngine.playQualify();
+          } else {
+            // Solid door! Bounce runner back firmly
+            const pushSide = runner.pos.z >= door.z ? 1 : -1;
+            runner.pos.z = door.z + pushSide * (halfD + 0.08);
+            runner.vel.z = pushSide * (shielded ? 3.5 : 8.5);
+            if (!shielded) {
+              runner.vel.y = Math.max(runner.vel.y, 3.2);
+              runner.tumbleTimer = 0.22;
+            }
+            if (runner.state.isPlayer) soundEngine.playBounce();
+          }
+        }
+      }
+    }
+
+    // 5. Rolling Giant Snowballs (Tundra Run)
+    if (stage.rollingHazards.length > 0) {
+      for (const rh of stage.rollingHazards) {
+        if (!rh.mesh.visible) continue;
+        const dx = runner.pos.x - rh.x;
+        const dy = runner.pos.y + 0.85 - rh.y;
+        const dz = runner.pos.z - rh.z;
+        const hitR = rh.radius + 0.48;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        if (dSq < hitR * hitR && dSq > 0.001) {
+          const d = Math.sqrt(dSq);
+          if (shielded) {
+            runner.vel.x = (dx / d) * 3.5;
+            runner.vel.z = Math.max(2.5, (dz / d) * 3.5);
+          } else {
+            runner.vel.x = (dx / d) * rh.impulse * 0.75;
+            runner.vel.z = Math.max(9.5, (dz / d) * rh.impulse);
+            runner.vel.y = 6.6;
+            runner.grounded = false;
+            runner.tumbleTimer = 0.38;
+          }
+          if (runner.state.isPlayer) soundEngine.playBounce();
+        }
       }
     }
   }
@@ -3384,18 +4122,80 @@ export class TumbleGameEngine {
         );
       }
 
-      // Steer toward finish with slight lane weaving and moving bridge tracking
+      // Steer toward finish with slight lane weaving and stage-specific tracking
       let targetX = bot.aiLaneOffset;
       if (stage.stageId === 'obstacle_sprint' && bot.pos.z < -68 && bot.pos.z > -84) {
         const bridge = stage.platforms.find((p) => p.id === 'moving_bridge');
         if (bridge) targetX = bridge.x;
       } else if (stage.stageId === 'whirly_seesaw' && bot.pos.z < -10 && bot.pos.z > -48) {
-        // Aim at nearest seesaw ahead
         const nextSS = stage.seesaws.find((s) => s.z < bot.pos.z + 2);
         if (nextSS) targetX = nextSS.x + (this.rng() - 0.5) * 2;
+      } else if (stage.stageId === 'door_dash' && stage.doors.length > 0) {
+        // Aim at an already-broken door in the nearest row ahead, otherwise pick a door slot
+        const aheadDoors = stage.doors.filter((d) => d.z < bot.pos.z - 0.5 && d.z > bot.pos.z - 22);
+        if (aheadDoors.length > 0) {
+          const nearestRowZ = Math.max(...aheadDoors.map((d) => d.z));
+          const rowDoors = aheadDoors.filter((d) => Math.abs(d.z - nearestRowZ) < 1);
+          const openDoor = rowDoors.find((d) => d.broken);
+          if (openDoor) {
+            targetX = openDoor.x;
+          } else {
+            const pick =
+              rowDoors.find((d) => d.breakable && this.rng() < 0.35 * bot.aiSkill) ||
+              rowDoors[Math.abs(Math.floor(bot.aiLaneOffset * 3)) % rowDoors.length];
+            if (pick) targetX = pick.x;
+          }
+        }
+      } else if (stage.stageId === 'tip_toe' && stage.tipToeTiles.length > 0 && bot.pos.z > -82) {
+        // Steer toward discovered safe tiles ahead, or cautiously scout next row
+        const nextTiles = stage.tipToeTiles.filter(
+          (t) => t.state !== 'gone' && t.z < bot.pos.z - 1.2 && t.z > bot.pos.z - 9.5
+        );
+        const discoveredAhead = nextTiles.filter((t) => t.discovered);
+        if (discoveredAhead.length > 0) {
+          let best = discoveredAhead[0];
+          let bestD = Infinity;
+          for (const t of discoveredAhead) {
+            const d = Math.abs(t.x - bot.pos.x);
+            if (d < bestD) {
+              bestD = d;
+              best = t;
+            }
+          }
+          targetX = best.x;
+        } else if (nextTiles.length > 0) {
+          const safeCandidates = nextTiles.filter((t) => t.safe);
+          const pick =
+            safeCandidates.length > 0 && this.rng() < 0.45 + bot.aiSkill * 0.35
+              ? safeCandidates[0]
+              : nextTiles[Math.abs(Math.floor(bot.aiLaneOffset * 2)) % nextTiles.length];
+          if (pick) targetX = pick.x;
+        }
+      } else if (stage.stageId === 'big_fans') {
+        const nextFan = stage.turntables.find((t) => t.z < bot.pos.z + 1.5 && t.z > bot.pos.z - 18);
+        if (nextFan) targetX = nextFan.x;
+      } else if (stage.stageId === 'lily_leapers') {
+        const nextPad = stage.platforms.find(
+          (p) => p.bouncy && p.baseZ < bot.pos.z - 1.0 && p.baseZ > bot.pos.z - 16
+        );
+        if (nextPad) targetX = nextPad.baseX;
+      } else if (stage.stageId === 'slime_climb') {
+        if (bot.pos.z < -48 && bot.pos.z > -72) {
+          const nextShift = stage.platforms.find(
+            (p) => p.movingX && p.baseZ < bot.pos.z + 2 && p.baseZ > bot.pos.z - 16
+          );
+          if (nextShift) targetX = nextShift.x;
+        } else if (bot.pos.z < -99 && bot.pos.z > -124) {
+          targetX = bot.aiLaneOffset >= 0 ? 4.4 : -4.4;
+        }
+      } else if (stage.stageId === 'starchart_highway' && bot.pos.z < -53 && bot.pos.z > -92) {
+        const nextHover = stage.platforms.find(
+          (p) => p.movingX && p.baseZ < bot.pos.z + 2 && p.baseZ > bot.pos.z - 16
+        );
+        if (nextHover) targetX = nextHover.x;
       }
 
-      // Avoid bumpers directly ahead
+      // Avoid bumpers & rolling snowballs directly ahead
       for (const b of stage.bumpers) {
         const dz = bot.pos.z - b.z;
         const dx = bot.pos.x - b.x;
@@ -3403,14 +4203,36 @@ export class TumbleGameEngine {
           targetX += dx >= 0 ? 3.5 : -3.5;
         }
       }
+      for (const rh of stage.rollingHazards) {
+        if (!rh.mesh.visible) continue;
+        const dz = bot.pos.z - rh.z;
+        const dx = bot.pos.x - rh.x;
+        if (dz > -1 && dz < 11 && Math.abs(dx) < rh.radius + 1.6) {
+          targetX += dx >= 0 ? 4.2 : -4.2;
+        }
+      }
 
       outDir.set(targetX - bot.pos.x, 0, -10).normalize();
 
       // Jump across gaps or near sweepers
       if (bot.grounded && bot.aiJumpCooldown <= 0) {
-        const nearGap =
+        let nearGap =
           (stage.stageId === 'obstacle_sprint' && (Math.abs(bot.pos.z + 73.5) < 1.6 || Math.abs(bot.pos.z + 83.5) < 1.6)) ||
-          (stage.stageId === 'whirly_seesaw' && Math.abs(bot.pos.z + 102) < 2.2);
+          (stage.stageId === 'whirly_seesaw' && Math.abs(bot.pos.z + 102) < 2.2) ||
+          (stage.stageId === 'slime_climb' && (Math.abs(bot.pos.z + 49.5) < 1.6 || Math.abs(bot.pos.z + 60) < 1.6)) ||
+          (stage.stageId === 'starchart_highway' &&
+            (Math.abs(bot.pos.z + 55) < 1.8 || Math.abs(bot.pos.z + 67) < 1.8 || Math.abs(bot.pos.z + 79) < 1.8 || Math.abs(bot.pos.z + 91) < 1.8)) ||
+          (stage.stageId === 'lily_leapers' && (Math.abs(bot.pos.z + 6.5) < 1.8 || Math.abs(bot.pos.z + 55) < 1.8 || Math.abs(bot.pos.z + 103) < 1.8));
+        if (stage.stageId === 'big_fans') {
+          const curFan = stage.turntables.find(
+            (t) => Math.hypot(bot.pos.x - t.x, bot.pos.z - t.z) <= t.radius + 0.8
+          );
+          if (curFan && bot.pos.z < curFan.z - curFan.radius + 2.2) {
+            nearGap = true;
+          } else if (Math.abs(bot.pos.z + 7.5) < 1.8 || Math.abs(bot.pos.z + 56.5) < 1.8 || Math.abs(bot.pos.z + 104) < 1.8) {
+            nearGap = true;
+          }
+        }
         let nearSweeper = false;
         for (const sw of stage.sweepers) {
           if (Math.hypot(bot.pos.x - sw.x, bot.pos.z - sw.z) < sw.length + 0.8) {
@@ -3419,7 +4241,7 @@ export class TumbleGameEngine {
         }
         if (nearGap || nearSweeper) {
           bot.jumpBufferTimer = 0.1;
-          bot.aiJumpCooldown = 0.65;
+          bot.aiJumpCooldown = 0.6;
         }
       }
     } else if (stage.stageId === 'hex_drop') {
@@ -4120,8 +4942,60 @@ export class TumbleGameEngine {
       };
     }
 
+    const minimapRunners: MinimapRunnerDot[] =
+      this.minimapCourse &&
+      (this.phase === 'intro' || this.phase === 'countdown' || this.phase === 'playing')
+        ? this.runners.map((r) => {
+            const isFocus = this.isSpectator
+              ? r.state.id === this.spectateTargetId
+              : r.state.isPlayer;
+            const teamHex =
+              r.state.teamId !== null && TEAMS[r.state.teamId]
+                ? TEAMS[r.state.teamId].hex
+                : r.state.appearance.bodyColor;
+            return {
+              id: r.state.id,
+              x: Math.round(r.pos.x * 10) / 10,
+              z: Math.round(r.pos.z * 10) / 10,
+              yaw: r.yaw,
+              isFocus,
+              color: teamHex,
+              eliminated: r.state.eliminated,
+              finished: r.state.finished,
+            };
+          })
+        : [];
+
+    const introProgress =
+      this.phase === 'intro' && this.introDurationSec > 0
+        ? Math.max(0, Math.min(1, 1 - Math.max(0, this.phaseTimer) / this.introDurationSec))
+        : 0;
+
+    let minimapTargetPoint: { x: number; z: number; label: string } | null = null;
+    if (
+      this.activeStage?.stageId === 'quiz_relay' &&
+      this.activeStage.quizGates[this.quizSectionIdx]
+    ) {
+      const curGate = this.activeStage.quizGates[this.quizSectionIdx];
+      const solvedCur = (playerRunner?.quizSolvedCount || 0) > this.quizSectionIdx;
+      if (solvedCur && this.quizSectionIdx < this.activeStage.quizGates.length - 1) {
+        minimapTargetPoint = {
+          x: curGate.nextWaitCenterX,
+          z: curGate.nextWaitCenterZ,
+          label: '발판',
+        };
+      } else {
+        minimapTargetPoint = {
+          x: curGate.gateCenterX,
+          z: curGate.quizGateZ,
+          label: `Q${this.quizSectionIdx + 1}`,
+        };
+      }
+    }
+
     const snapshot: HudSnapshot = {
       phase: this.phase,
+      introProgress,
       currentRound: this.currentRoundIdx + 1,
       totalRounds: this.playlist.length || 1,
       stageId,
@@ -4145,6 +5019,9 @@ export class TumbleGameEngine {
       spectateTargetId: this.spectateTargetId,
       spectatorTargets,
       quizState,
+      minimapCourse: this.minimapCourse,
+      minimapRunners,
+      minimapTargetPoint,
     };
     this.callbacks.onHudUpdate(snapshot);
   }
@@ -4165,6 +5042,8 @@ export class TumbleGameEngine {
 
     soundEngine.setBgmTrack('none');
     this.clearActiveWorld();
+    this.envTexture?.dispose();
+    this.envTexture = null;
     this.renderer.dispose();
     if (dom.parentElement) {
       dom.parentElement.removeChild(dom);

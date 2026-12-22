@@ -11,8 +11,10 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { RoomMember } from '../game/roomTypes';
-import { HudSnapshot, STAGE_MAP, TEAMS } from '../game/types';
+import { GraphicsQuality, HudSnapshot, STAGE_MAP, TEAMS } from '../game/types';
 import { BgmVolumeControl } from './BgmVolumeControl';
+import { GraphicsQualityControl } from './GraphicsQualityControl';
+import { Minimap } from './Minimap';
 
 interface GameHudProps {
   hud: HudSnapshot;
@@ -26,6 +28,8 @@ interface GameHudProps {
   onToggleBgm?: () => void;
   onChangeBgmVolume?: (volume: number) => void;
   onToggleMute?: () => void;
+  graphicsQuality?: GraphicsQuality;
+  onChangeGraphicsQuality?: (quality: GraphicsQuality) => void;
   onExitMatch: () => void;
   onTouchMove: (x: number, z: number) => void;
   onJump: () => void;
@@ -46,6 +50,8 @@ export const GameHud: React.FC<GameHudProps> = ({
   onToggleBgm,
   onChangeBgmVolume,
   onToggleMute,
+  graphicsQuality,
+  onChangeGraphicsQuality,
   onExitMatch,
   onTouchMove,
   onJump,
@@ -241,6 +247,14 @@ export const GameHud: React.FC<GameHudProps> = ({
             )}
           </div>
 
+          {graphicsQuality && onChangeGraphicsQuality && (
+            <GraphicsQualityControl
+              compact
+              quality={graphicsQuality}
+              onChange={onChangeGraphicsQuality}
+            />
+          )}
+
           {onToggleBgm && onToggleMute && onChangeBgmVolume && (
             <BgmVolumeControl
               compact
@@ -273,9 +287,20 @@ export const GameHud: React.FC<GameHudProps> = ({
           </div>
         )}
         {hud.phase === 'intro' && (
-          <div className="hud-panel-strong rounded-2xl px-6 py-3 text-center">
-            <p className="font-display text-2xl font-black text-white">{stageMeta.name}</p>
+          <div className="hud-panel-strong fixed left-1/2 top-24 z-30 w-[min(420px,90vw)] -translate-x-1/2 rounded-2xl border border-sky-400/40 px-5 py-3 text-center shadow-xl">
+            <div className="flex items-center justify-center gap-2 text-[11px] font-extrabold text-sky-300">
+              <span>코스 미리보기</span>
+              <span aria-hidden="true">·</span>
+              <span>{stageMeta.categoryLabel}</span>
+            </div>
+            <p className="font-display mt-0.5 text-xl font-black text-white">{stageMeta.name}</p>
             <p className="mt-1 text-xs text-slate-300">{stageMeta.description}</p>
+            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full bg-sky-400 transition-all duration-100"
+                style={{ width: `${Math.round(hud.introProgress * 100)}%` }}
+              />
+            </div>
           </div>
         )}
         {hud.phase === 'playing' && quiz && quiz.subPhase === 'align_countdown' && (
@@ -535,6 +560,21 @@ export const GameHud: React.FC<GameHudProps> = ({
               점프
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Bottom-Right Live 2D Minimap */}
+      {hud.minimapCourse && (
+        <div
+          className={`fixed right-4 z-30 ${
+            canSpectate ? 'bottom-32 sm:bottom-28' : 'bottom-24 lg:bottom-4'
+          }`}
+        >
+          <Minimap
+            course={hud.minimapCourse}
+            runners={hud.minimapRunners}
+            targetPoint={hud.minimapTargetPoint}
+          />
         </div>
       )}
     </div>

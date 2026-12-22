@@ -71,11 +71,19 @@ service cloud.firestore {
         && arr.size() >= 1
         && arr.size() <= 7
         && arr[0] is string
-        && arr.toSet().hasOnly(['obstacle_sprint', 'whirly_seesaw', 'hex_drop', 'jump_sweeper', 'crown_blitz', 'quiz_relay']);
+        && arr.toSet().hasOnly([
+          'obstacle_sprint', 'whirly_seesaw', 'door_dash', 'tip_toe', 'slime_climb',
+          'big_fans', 'tundra_run', 'lily_leapers', 'starchart_highway',
+          'hex_drop', 'jump_sweeper', 'crown_blitz', 'quiz_relay'
+        ]);
     }
 
     function isValidStageId(val) {
-      return val is string && val in ['obstacle_sprint', 'whirly_seesaw', 'hex_drop', 'jump_sweeper', 'crown_blitz', 'quiz_relay'];
+      return val is string && val in [
+        'obstacle_sprint', 'whirly_seesaw', 'door_dash', 'tip_toe', 'slime_climb',
+        'big_fans', 'tundra_run', 'lily_leapers', 'starchart_highway',
+        'hex_drop', 'jump_sweeper', 'crown_blitz', 'quiz_relay'
+      ];
     }
 
     function isValidQuizQuestions(arr) {

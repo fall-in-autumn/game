@@ -78,9 +78,9 @@ function defaultStagesForMode(mode: GameMode, count: RoundCount): StageId[] {
   if (mode === 'quiz_relay') return ['quiz_relay'];
   const pool: StageId[] =
     mode === 'race'
-      ? ['obstacle_sprint', 'whirly_seesaw']
+      ? REGULAR_STAGES.filter((s) => s.category === 'race').map((s) => s.id)
       : mode === 'survival'
-        ? ['hex_drop', 'jump_sweeper']
+        ? REGULAR_STAGES.filter((s) => s.category === 'survival').map((s) => s.id)
         : mode === 'final'
           ? ['crown_blitz']
           : REGULAR_STAGES.map((s) => s.id);
@@ -584,7 +584,7 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
             })}
           </div>
 
-          <div className="grid grid-cols-1 gap-1.5">
+          <div className="custom-scroll grid max-h-56 grid-cols-1 gap-1.5 overflow-y-auto pr-1">
             {REGULAR_STAGES.map((stage) => {
               const isPicked = selectedStageInActiveSlot === stage.id;
               return (
@@ -608,6 +608,9 @@ export const MatchSettingsControls: React.FC<MatchSettingsControlsProps> = ({
                       <span className="truncate text-xs font-extrabold text-white">
                         {stage.name}
                       </span>
+                    </div>
+                    <div className="truncate pl-3.5 text-[10px] text-slate-400">
+                      {stage.subtitle}
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5 text-[10px] font-bold text-slate-400">

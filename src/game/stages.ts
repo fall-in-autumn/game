@@ -179,8 +179,71 @@ export interface QuizGateSection {
   quizBarrierMesh: THREE.Mesh;
 }
 
+export interface BreakableDoor {
+  id: string;
+  row: number;
+  x: number;
+  y: number; // bottom y
+  z: number;
+  w: number;
+  h: number;
+  d: number;
+  breakable: boolean;
+  broken: boolean;
+  breakTimer: number;
+  velX: number;
+  velY: number;
+  velZ: number;
+  rotSpeedX: number;
+  rotSpeedZ: number;
+  mesh: THREE.Group;
+}
+
+export interface TipToeTile {
+  id: string;
+  row: number;
+  col: number;
+  x: number;
+  y: number; // top surface y
+  z: number;
+  w: number;
+  d: number;
+  h: number;
+  safe: boolean;
+  discovered: boolean;
+  state: 'solid' | 'shaking' | 'gone';
+  timer: number;
+  mesh: THREE.Mesh;
+  material: THREE.MeshStandardMaterial;
+}
+
+export interface RollingHazard {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  startZ: number;
+  endZ: number;
+  startY: number;
+  endY: number;
+  speed: number;
+  phase: number;
+  impulse: number;
+  mesh: THREE.Object3D;
+}
+
+export interface SlimeHazard {
+  y: number;
+  startY: number;
+  maxY: number;
+  riseSpeed: number;
+  mesh: THREE.Mesh;
+}
+
 export interface StageBuildOptions {
   quizItemsEnabled?: boolean;
+  seed?: number;
 }
 
 export interface StageBuildResult {
@@ -194,6 +257,10 @@ export interface StageBuildResult {
   pendulums: PendulumObstacle[];
   hexTiles: HexTileData[];
   hexMesh: THREE.InstancedMesh | null;
+  doors: BreakableDoor[];
+  tipToeTiles: TipToeTile[];
+  rollingHazards: RollingHazard[];
+  slimeHazard: SlimeHazard | null;
   rings: CollectibleRing[];
   powerUps: PowerUpItem[];
   quizGates: QuizGateSection[];
@@ -213,6 +280,10 @@ export interface StageBuildResult {
 }
 
 function addArenaBackdrop(group: THREE.Group, centerZ: number, scale = 1): void {
+  const decorGroup = new THREE.Group();
+  decorGroup.userData.isDecor = true;
+  group.add(decorGroup);
+
   const cloudMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     roughness: 0.92,
@@ -246,7 +317,7 @@ function addArenaBackdrop(group: THREE.Group, centerZ: number, scale = 1): void 
       cloud.add(puff);
     }
     cloud.rotation.y = idx * 0.8;
-    group.add(cloud);
+    decorGroup.add(cloud);
   });
 
   // Floating broadcast rings / game-show pylons along the sides
@@ -262,7 +333,7 @@ function addArenaBackdrop(group: THREE.Group, centerZ: number, scale = 1): void 
     ring.position.set(side * (34 + (i % 3) * 8), 8 + (i % 3) * 6, centerZ + 35 - i * 28);
     ring.rotation.y = side * 0.45;
     ring.rotation.x = 0.15;
-    group.add(ring);
+    decorGroup.add(ring);
   }
 }
 
@@ -554,6 +625,10 @@ export function buildStage(
   const pendulums: PendulumObstacle[] = [];
   const hexTiles: HexTileData[] = [];
   let hexMesh: THREE.InstancedMesh | null = null;
+  const doors: BreakableDoor[] = [];
+  const tipToeTiles: TipToeTile[] = [];
+  const rollingHazards: RollingHazard[] = [];
+  let slimeHazard: SlimeHazard | null = null;
   const rings: CollectibleRing[] = [];
   const powerUps: PowerUpItem[] = [];
   const quizGates: QuizGateSection[] = [];
@@ -561,6 +636,17 @@ export function buildStage(
   let finishZ: number | null = null;
   const checkpoints: { z: number; x: number; y: number }[] = [];
   const spawnPoints: THREE.Vector3[] = [];
+
+  const createStageRng = (seedInput: number) => {
+    let state = (Math.trunc(seedInput) >>> 0) || 133791;
+    return () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const stageRng = createStageRng((options?.seed ?? 4219) ^ (stageId.length * 9973));
 
   const createQuizBannerTexture = (
     titleText: string,
@@ -1054,6 +1140,1159 @@ export function buildStage(
     addPowerUp('jump', 0, 1.35, -87);
     addPowerUp('speed', 0, 1.35, -98);
     addPowerUp('star', 0, 2.6, -122);
+  } else if (stageId === 'door_dash') {
+    // Season 1: Door Dash — Smash through breakable doors and plunge down the final slide!
+    finishZ = -146;
+    killY = -14;
+    arenaCenter.set(0, 0, -70);
+    arenaRadius = 86;
+    skyTopHex = 0x38bdf8;
+    skyFogHex = 0xe0f2fe;
+    introCamStart.set(16, 26, -138);
+    introCamEnd.set(0, 13, 18);
+    introCamLookAt.set(0, 2, -35);
+
+    addArenaBackdrop(group, -70, 1);
+
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 5; c++) {
+        spawnPoints.push(new THREE.Vector3((c - 2) * 2.7, 0.1, 6.5 - r * 2.3));
+      }
+    }
+    checkpoints.push(
+      { z: 0, x: 0, y: 0.2 },
+      { z: -46, x: 0, y: 0.2 },
+      { z: -86, x: 0, y: 0.2 },
+      { z: -124, x: 0, y: 0.2 }
+    );
+
+    // Wide colorful stadium deck from start through all 6 door rows
+    addBoxPlatform('dd_start', 0, 0, 2, 24, 2, 16, 0xf8fafc, { tex: gridTex, repeat: [6, 4], railSides: true });
+    const startArch = createArchway(22, 8.8, 0xf43f5e, false, maxAnisotropy);
+    startArch.position.set(0, 0, -6);
+    group.add(startArch);
+
+    addBoxPlatform('dd_main_1', 0, 0, -34, 24, 2, 56, 0xfef2f2, { tex: gridTex, repeat: [6, 12], railSides: true });
+    addBoxPlatform('dd_main_2', 0, 0, -92, 20, 2, 60, 0xf0f9ff, { tex: gridTex, repeat: [5, 13], railSides: true });
+
+    // 6 Door Rows: narrowing from 6 doors down to 3 doors
+    const rowSpecs: { z: number; count: number; deckW: number; realCount: number; color: number }[] = [
+      { z: -18, count: 6, deckW: 22.8, realCount: 3, color: 0xf43f5e },
+      { z: -38, count: 5, deckW: 21.5, realCount: 2, color: 0xf97316 },
+      { z: -58, count: 5, deckW: 21.5, realCount: 2, color: 0xec4899 },
+      { z: -78, count: 4, deckW: 18.8, realCount: 2, color: 0x8b5cf6 },
+      { z: -98, count: 4, deckW: 18.8, realCount: 2, color: 0x0ea5e9 },
+      { z: -116, count: 3, deckW: 16.5, realCount: 1, color: 0x10b981 },
+    ];
+
+    const pillarMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.25 });
+    const topBeamMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.35, metalness: 0.2 });
+
+    rowSpecs.forEach((row, rowIdx) => {
+      const slotW = row.deckW / row.count;
+      const doorW = slotW - 0.55;
+      const doorH = 4.6;
+      const startX = -row.deckW / 2;
+
+      // Pick deterministic breakable indices for this row
+      const indices = Array.from({ length: row.count }, (_, i) => i);
+      for (let i = indices.length - 1; i > 0; i--) {
+        const j = Math.floor(stageRng() * (i + 1));
+        [indices[i], indices[j]] = [indices[j], indices[i]];
+      }
+      const breakableSet = new Set(indices.slice(0, row.realCount));
+
+      // Header lintel above door wall
+      const lintel = new THREE.Mesh(new THREE.BoxGeometry(row.deckW + 1.2, 1.0, 1.3), topBeamMat);
+      lintel.position.set(0, doorH + 0.5, row.z);
+      lintel.castShadow = true;
+      group.add(lintel);
+
+      // Dividers between doors
+      for (let p = 0; p <= row.count; p++) {
+        const px = startX + p * slotW;
+        const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.55, doorH + 0.8, 1.15), pillarMat);
+        pillar.position.set(px, (doorH + 0.8) / 2, row.z);
+        pillar.castShadow = true;
+        group.add(pillar);
+      }
+
+      // Individual Door Panels
+      for (let c = 0; c < row.count; c++) {
+        const cx = startX + (c + 0.5) * slotW;
+        const isBreakable = breakableSet.has(c);
+        const doorGroup = new THREE.Group();
+        doorGroup.position.set(cx, doorH / 2, row.z);
+
+        const panelMat = new THREE.MeshStandardMaterial({
+          color: row.color,
+          roughness: 0.36,
+          metalness: 0.08,
+        });
+        const panel = new THREE.Mesh(new THREE.BoxGeometry(doorW, doorH, 0.72), panelMat);
+        panel.castShadow = true;
+        panel.receiveShadow = true;
+        doorGroup.add(panel);
+
+        // Decorative triangle emblem (subtly slightly lower on breakable doors just like Fall Guys!)
+        const emblemY = isBreakable ? -0.18 : 0.14;
+        const emblemMat = new THREE.MeshStandardMaterial({
+          color: 0xfef08a,
+          roughness: 0.3,
+          metalness: 0.15,
+        });
+        const emblem = new THREE.Mesh(new THREE.ConeGeometry(0.68, 1.05, 3), emblemMat);
+        emblem.position.set(0, emblemY, 0.42);
+        emblem.rotation.x = Math.PI / 2;
+        doorGroup.add(emblem);
+
+        const frameBar = new THREE.Mesh(
+          new THREE.BoxGeometry(doorW - 0.3, 0.22, 0.82),
+          new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.4 })
+        );
+        frameBar.position.set(0, -doorH / 2 + 0.42, 0);
+        doorGroup.add(frameBar);
+
+        group.add(doorGroup);
+        doors.push({
+          id: `door_${rowIdx}_${c}`,
+          row: rowIdx,
+          x: cx,
+          y: 0,
+          z: row.z,
+          w: doorW,
+          h: doorH,
+          d: 0.9,
+          breakable: isBreakable,
+          broken: false,
+          breakTimer: 0,
+          velX: 0,
+          velY: 0,
+          velZ: 0,
+          rotSpeedX: 0,
+          rotSpeedZ: 0,
+          mesh: doorGroup,
+        });
+      }
+    });
+
+    // Final Plunge Slide & Finish Deck
+    addBoxPlatform('dd_plunge_ramp', 0, -2.0, -130, 16, 1.8, 16, 0x38bdf8, {
+      tex: boostTex,
+      repeat: [3, 3],
+      conveyorZ: -7.5,
+      slopeZ: -4.0,
+      railSides: true,
+    });
+    addBoxPlatform('dd_finish', 0, -4.0, -148, 22, 2, 18, 0xf8fafc, {
+      tex: finishTex,
+      repeat: [6, 4],
+      railSides: true,
+    });
+    const ddFinishArch = createArchway(20, 9.5, 0xf59e0b, true, maxAnisotropy);
+    ddFinishArch.position.set(0, -4.0, -144.5);
+    group.add(ddFinishArch);
+
+    addPowerUp('speed', 0, 1.35, -28);
+    addPowerUp('shockwave', -5.5, 1.35, -48);
+    addPowerUp('shield', 5.5, 1.35, -68);
+    addPowerUp('speed', 0, 1.35, -88);
+    addPowerUp('star', 0, 1.35, -108);
+  } else if (stageId === 'tip_toe') {
+    // Season 1 & S3: Tip Toe — Reveal the hidden golden path across suspended puzzle tiles!
+    finishZ = -104;
+    killY = -12;
+    arenaCenter.set(0, 0, -50);
+    arenaRadius = 68;
+    skyTopHex = 0xfb923c;
+    skyFogHex = 0xfef3c7;
+    introCamStart.set(20, 26, -102);
+    introCamEnd.set(0, 14, 18);
+    introCamLookAt.set(0, 1, -46);
+
+    addArenaBackdrop(group, -50, 1);
+
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 5; c++) {
+        spawnPoints.push(new THREE.Vector3((c - 2) * 2.8, 0.1, 6.5 - r * 2.2));
+      }
+    }
+    checkpoints.push(
+      { z: 0, x: 0, y: 0.2 },
+      { z: -48, x: 0, y: 0.2 }
+    );
+
+    // Starting terrace
+    addBoxPlatform('tt_start', 0, 0, 2, 24, 2, 16, 0xf8fafc, {
+      tex: gridTex,
+      repeat: [6, 4],
+      railSides: true,
+    });
+    const ttStartArch = createArchway(22, 8.8, 0xeab308, false, maxAnisotropy);
+    ttStartArch.position.set(0, 0, -5.5);
+    group.add(ttStartArch);
+
+    // Generate deterministic connected safe path across 7 cols x 11 rows
+    const COLS = 7;
+    const ROWS = 11;
+    const TILE_W = 3.2;
+    const TILE_D = 6.2;
+    const GAP_X = 0.28;
+    const GAP_Z = 0.28;
+    const STEP_X = TILE_W + GAP_X;
+    const STEP_Z = TILE_D + GAP_Z;
+    const gridStartZ = -10.5;
+
+    const safeMap: boolean[][] = Array.from({ length: ROWS }, () =>
+      Array.from({ length: COLS }, () => false)
+    );
+
+    let curCol = 1 + Math.floor(stageRng() * (COLS - 2));
+    safeMap[0][curCol] = true;
+    // Also mark adjacent neighbor on row 0 safe so opening traffic fans out cleanly
+    const openAdj = curCol + (stageRng() < 0.5 ? -1 : 1);
+    if (openAdj >= 0 && openAdj < COLS) safeMap[0][openAdj] = true;
+
+    for (let r = 1; r < ROWS; r++) {
+      safeMap[r][curCol] = true;
+      // Optionally meander 1-2 columns horizontally while staying connected
+      const meanderRoll = stageRng();
+      if (meanderRoll < 0.72) {
+        const dir =
+          curCol <= 1 ? 1 : curCol >= COLS - 2 ? -1 : stageRng() < 0.5 ? -1 : 1;
+        const steps = stageRng() < 0.42 ? 2 : 1;
+        for (let s = 0; s < steps; s++) {
+          const nextCol = Math.max(0, Math.min(COLS - 1, curCol + dir));
+          curCol = nextCol;
+          safeMap[r][curCol] = true;
+        }
+      }
+    }
+
+    // Build all 77 puzzle tiles
+    const tileGeo = new THREE.BoxGeometry(TILE_W, 0.85, TILE_D);
+    for (let r = 0; r < ROWS; r++) {
+      const tz = gridStartZ - r * STEP_Z;
+      for (let c = 0; c < COLS; c++) {
+        const tx = (c - (COLS - 1) / 2) * STEP_X;
+        const isSafe = safeMap[r][c];
+        const baseColor = (r + c) % 2 === 0 ? 0xfbbf24 : 0xf59e0b;
+        const tileMat = new THREE.MeshStandardMaterial({
+          color: baseColor,
+          emissive: 0x000000,
+          emissiveIntensity: 0,
+          roughness: 0.35,
+          metalness: 0.1,
+        });
+        const tileMesh = new THREE.Mesh(tileGeo, tileMat);
+        tileMesh.position.set(tx, -0.425, tz);
+        tileMesh.castShadow = true;
+        tileMesh.receiveShadow = true;
+        group.add(tileMesh);
+
+        tipToeTiles.push({
+          id: `tt_${r}_${c}`,
+          row: r,
+          col: c,
+          x: tx,
+          y: 0,
+          z: tz,
+          w: TILE_W,
+          d: TILE_D,
+          h: 0.85,
+          safe: isSafe,
+          discovered: false,
+          state: 'solid',
+          timer: 0,
+          mesh: tileMesh,
+          material: tileMat,
+        });
+      }
+    }
+
+    // Mid-side glowing guide lanterns (decor)
+    const gridEndZ = gridStartZ - (ROWS - 1) * STEP_Z - TILE_D / 2; // approx -78.4
+    // Final dramatic leap deck + finish plaza
+    addBoxPlatform('tt_leap_pad', 0, 0, gridEndZ - 5.2, 16, 1.5, 6.2, 0x10b981, {
+      bouncy: true,
+      bounceVelocity: 15.5,
+    });
+    addBoxPlatform('tt_finish', 0, 0.6, gridEndZ - 24, 24, 2, 18, 0xf8fafc, {
+      tex: finishTex,
+      repeat: [6, 4],
+      railSides: true,
+    });
+    finishZ = gridEndZ - 21;
+    const ttFinishArch = createArchway(22, 9.5, 0xf59e0b, true, maxAnisotropy);
+    ttFinishArch.position.set(0, 0.6, finishZ);
+    group.add(ttFinishArch);
+    checkpoints[1] = { z: gridEndZ - 5.2, x: 0, y: 0.4 };
+
+    addPowerUp('shield', -4.5, 1.4, -3.5);
+    addPowerUp('jump', 4.5, 1.4, -3.5);
+  } else if (stageId === 'slime_climb') {
+    // Season 1 & 4: Slime Climb — Outclimb the rising neon pink slime up a 3-tier obstacle mountain!
+    finishZ = -146;
+    killY = -12;
+    arenaCenter.set(0, 7, -70);
+    arenaRadius = 86;
+    skyTopHex = 0xa855f7;
+    skyFogHex = 0xfbcfe8;
+    introCamStart.set(18, 30, -142);
+    introCamEnd.set(0, 12, 18);
+    introCamLookAt.set(0, 6, -45);
+
+    addArenaBackdrop(group, -70, 1.05);
+
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 5; c++) {
+        spawnPoints.push(new THREE.Vector3((c - 2) * 2.5, 0.1, 6.0 - r * 2.2));
+      }
+    }
+    checkpoints.push(
+      { z: 0, x: 0, y: 0.2 },
+      { z: -42, x: 0, y: 4.3 },
+      { z: -88, x: 0, y: 8.8 },
+      { z: -124, x: 0, y: 12.8 }
+    );
+
+    // Tier 1: Start + Bumper Climb Ramp (Y=0 -> Y=4)
+    addBoxPlatform('sc_start', 0, 0, 1, 20, 2, 16, 0xf8fafc, {
+      tex: gridTex,
+      repeat: [5, 4],
+      railSides: true,
+    });
+    const scStartArch = createArchway(18, 8.5, 0xec4899, false, maxAnisotropy);
+    scStartArch.position.set(0, 0, -6.5);
+    group.add(scStartArch);
+
+    addBoxPlatform('sc_ramp1', 0, 2.0, -22, 16, 1.8, 30, 0xfbbf24, {
+      tex: boostTex,
+      repeat: [3, 6],
+      slopeZ: 4.0,
+      conveyorZ: -3.2,
+      railSides: true,
+    });
+    const scBumpers1: [number, number, number, number][] = [
+      [-4.2, 1.2, -14, 0xf43f5e],
+      [4.2, 1.6, -18, 0x38bdf8],
+      [0, 2.2, -23, 0x10b981],
+      [-3.8, 2.9, -29, 0x8b5cf6],
+      [3.8, 3.2, -32, 0xf97316],
+    ];
+    for (const [bx, by, bz, col] of scBumpers1) {
+      const bm = createBumperMesh(1.3, 2.2, col);
+      bm.position.set(bx, by, bz);
+      group.add(bm);
+      bumpers.push({ x: bx, y: by, z: bz, radius: 1.35, height: 2.2, impulse: 13.5, pulseTimer: 0, mesh: bm });
+    }
+
+    // Tier 1 Terrace (Y=4, Z=-42)
+    addBoxPlatform('sc_terrace1', 0, 4.0, -43, 20, 2, 14, 0xf8fafc, {
+      tex: gridTex,
+      repeat: [5, 3],
+      railSides: true,
+    });
+
+    // Tier 2: Shifting Pusher Bridges + Climbing Ramp (Y=4 -> Y=8.5)
+    addBoxPlatform('sc_shift1', -3, 4.5, -55, 8.8, 1.5, 8.5, 0x38bdf8, {
+      movingX: { amp: 4.6, speed: 1.65, phase: 0 },
+    });
+    addBoxPlatform('sc_shift2', 3, 5.2, -65, 8.8, 1.5, 8.5, 0xf43f5e, {
+      movingX: { amp: 4.6, speed: 1.85, phase: Math.PI },
+    });
+    addBoxPlatform('sc_ramp2', 0, 6.85, -77, 15, 1.8, 15, 0xfef08a, {
+      slopeZ: 3.3,
+      railSides: true,
+    });
+
+    // Tier 2 Terrace + Dual Spinners (Y=8.5, Z=-92)
+    addBoxPlatform('sc_terrace2', 0, 8.5, -93, 20, 2, 18, 0xf1f5f9, {
+      tex: gridTex,
+      repeat: [5, 4],
+      railSides: true,
+    });
+    const scSpinners: [number, number, number][] = [
+      [-4.6, -89, 2.15],
+      [4.6, -97, -2.25],
+    ];
+    for (const [sx, sz, omega] of scSpinners) {
+      const sm = createSweeperMesh(5.2, true, 0.4, 0xec4899);
+      sm.position.set(sx, 9.28, sz);
+      group.add(sm);
+      sweepers.push({
+        x: sx,
+        y: 9.28,
+        z: sz,
+        length: 5.2,
+        doubleSided: true,
+        beamRadius: 0.42,
+        angle: sx * 0.3,
+        omega,
+        accel: 0,
+        maxOmega: Math.abs(omega),
+        knockback: 13.5,
+        mesh: sm,
+      });
+    }
+
+    // Tier 3: Twin Yellow Balance Beams & Pendulum Gauntlet climbing to Summit (Y=8.5 -> Y=12.5)
+    addBoxPlatform('sc_beam_l', -4.4, 10.5, -112, 3.8, 1.5, 20, 0xfbbf24, { slopeZ: 4.0 });
+    addBoxPlatform('sc_beam_r', 4.4, 10.5, -112, 3.8, 1.5, 20, 0xfbbf24, { slopeZ: 4.0 });
+
+    // Pendulum over the twin beams
+    const scPendZ = [-108, -116];
+    scPendZ.forEach((pz, i) => {
+      const py = 10.0 + i * 1.4;
+      const gantry = createArchway(15.5, 9.8, 0x64748b, false, maxAnisotropy);
+      gantry.position.set(0, py, pz);
+      group.add(gantry);
+
+      const pivotGroup = new THREE.Group();
+      pivotGroup.position.set(0, py + 9.8, pz);
+      const rope = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.14, 0.14, 7.6, 8),
+        new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.6, roughness: 0.35 })
+      );
+      rope.position.y = -3.8;
+      const ball = new THREE.Mesh(
+        new THREE.SphereGeometry(1.65, 16, 12),
+        new THREE.MeshStandardMaterial({ color: i === 0 ? 0xf43f5e : 0x38bdf8, roughness: 0.28 })
+      );
+      ball.position.y = -7.6;
+      ball.castShadow = true;
+      pivotGroup.add(rope, ball);
+      group.add(pivotGroup);
+
+      pendulums.push({
+        pivotX: 0,
+        pivotY: py + 9.8,
+        pivotZ: pz,
+        ropeLen: 7.6,
+        ballRadius: 1.7,
+        maxAngle: 0.72,
+        speed: 1.9 + i * 0.25,
+        phase: i * Math.PI,
+        curX: 0,
+        curY: py + 2.2,
+        curZ: pz,
+        pivotGroup,
+      });
+    });
+
+    // Summit Checkpoint + Final Sprint + Crowned Finish Deck (Y=12.5)
+    addBoxPlatform('sc_summit_run', 0, 12.5, -130, 16, 2, 16, 0x0284c7, {
+      tex: boostTex,
+      repeat: [3, 3],
+      conveyorZ: -6.5,
+      railSides: true,
+    });
+    addBoxPlatform('sc_finish', 0, 12.5, -148, 22, 2, 18, 0xf8fafc, {
+      tex: finishTex,
+      repeat: [6, 4],
+      railSides: true,
+    });
+    const scFinishArch = createArchway(20, 9.5, 0xf59e0b, true, maxAnisotropy);
+    scFinishArch.position.set(0, 12.5, -145);
+    group.add(scFinishArch);
+
+    // Rising Neon Pink Slime Sea underneath the entire mountain!
+    const slimeMat = new THREE.MeshStandardMaterial({
+      color: 0xf472b6,
+      emissive: 0xdb2777,
+      emissiveIntensity: 0.45,
+      transparent: true,
+      opacity: 0.82,
+      roughness: 0.22,
+      metalness: 0.08,
+    });
+    const slimeMesh = new THREE.Mesh(new THREE.BoxGeometry(110, 1.4, 210), slimeMat);
+    slimeMesh.position.set(0, -5.5, -70);
+    group.add(slimeMesh);
+    slimeHazard = {
+      y: -5.5,
+      startY: -5.5,
+      maxY: 11.4,
+      riseSpeed: 0.28,
+      mesh: slimeMesh,
+    };
+
+    addPowerUp('speed', 0, 5.4, -43);
+    addPowerUp('jump', 0, 9.85, -93);
+    addPowerUp('shield', -4.4, 11.8, -112);
+    addPowerUp('star', 4.4, 11.8, -112);
+  } else if (stageId === 'big_fans') {
+    // Season 2: Big Fans — Leap across giant rotating sky-fan blades suspended above the clouds!
+    finishZ = -148;
+    killY = -12;
+    arenaCenter.set(0, 4, -72);
+    arenaRadius = 86;
+    skyTopHex = 0x06b6d4;
+    skyFogHex = 0xccfbf1;
+    introCamStart.set(-18, 28, -142);
+    introCamEnd.set(0, 14, 18);
+    introCamLookAt.set(0, 4, -45);
+
+    addArenaBackdrop(group, -72, 1.05);
+
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 5; c++) {
+        spawnPoints.push(new THREE.Vector3((c - 2) * 2.5, 0.1, 6.0 - r * 2.2));
+      }
+    }
+    checkpoints.push(
+      { z: 0, x: 0, y: 0.2 },
+      { z: -50, x: 0, y: 2.8 },
+      { z: -98, x: 0, y: 5.6 }
+    );
+
+    addBoxPlatform('bf_start', 0, 0, 1, 20, 2, 16, 0xf8fafc, {
+      tex: gridTex,
+      repeat: [5, 4],
+      railSides: true,
+    });
+    const bfStartArch = createArchway(18, 8.5, 0x14b8a6, false, maxAnisotropy);
+    bfStartArch.position.set(0, 0, -6.5);
+    group.add(bfStartArch);
+
+    // Helper to build a giant stylized 4-blade sky fan turntable
+    const addGiantFan = (
+      fx: number,
+      fy: number,
+      fz: number,
+      radius: number,
+      omega: number,
+      bladeColor: number,
+      withOverheadBar = false
+    ) => {
+      const fanGroup = new THREE.Group();
+      fanGroup.position.set(fx, fy - 0.5, fz);
+
+      // Subtle outer safety ring so players can read exact jump perimeter
+      const ringMesh = new THREE.Mesh(
+        new THREE.TorusGeometry(radius - 0.25, 0.28, 8, 32),
+        new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.35 })
+      );
+      ringMesh.rotation.x = Math.PI / 2;
+      ringMesh.position.y = 0.42;
+      fanGroup.add(ringMesh);
+
+      // Central industrial fan hub
+      const hub = new THREE.Mesh(
+        new THREE.CylinderGeometry(2.0, 2.3, 1.45, 18),
+        new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.35, metalness: 0.35 })
+      );
+      hub.castShadow = true;
+      hub.receiveShadow = true;
+      fanGroup.add(hub);
+
+      const hubCap = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.2, 1.4, 0.4, 16),
+        new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.3, metalness: 0.25 })
+      );
+      hubCap.position.y = 0.85;
+      fanGroup.add(hubCap);
+
+      // 4 Wide Fan Blades (walkable!)
+      const bladeMat = new THREE.MeshStandardMaterial({
+        color: bladeColor,
+        roughness: 0.4,
+        metalness: 0.12,
+      });
+      const stripeMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        roughness: 0.3,
+      });
+      for (let b = 0; b < 4; b++) {
+        const arm = new THREE.Group();
+        arm.rotation.y = (b * Math.PI) / 2;
+        const blade = new THREE.Mesh(new THREE.BoxGeometry(radius - 0.35, 0.95, 3.6), bladeMat);
+        blade.position.set(radius / 2, 0, 0);
+        blade.castShadow = true;
+        blade.receiveShadow = true;
+        arm.add(blade);
+
+        const tip = new THREE.Mesh(new THREE.BoxGeometry(0.65, 1.0, 3.66), stripeMat);
+        tip.position.set(radius - 0.55, 0, 0);
+        arm.add(tip);
+        fanGroup.add(arm);
+      }
+
+      // Thin translucent disc base for smooth footing readability
+      const baseDisc = new THREE.Mesh(
+        new THREE.CylinderGeometry(radius, radius * 0.98, 0.4, 24),
+        new THREE.MeshStandardMaterial({
+          color: bladeColor,
+          transparent: true,
+          opacity: 0.35,
+          roughness: 0.5,
+        })
+      );
+      baseDisc.position.y = -0.15;
+      fanGroup.add(baseDisc);
+
+      group.add(fanGroup);
+      turntables.push({
+        x: fx,
+        y: fy,
+        z: fz,
+        radius,
+        h: 1.0,
+        omega,
+        angle: 0,
+        mesh: fanGroup,
+      });
+
+      if (withOverheadBar) {
+        const sm = createSweeperMesh(radius - 0.8, true, 0.38, 0xf43f5e);
+        sm.position.set(fx, fy + 0.85, fz);
+        group.add(sm);
+        sweepers.push({
+          x: fx,
+          y: fy + 0.85,
+          z: fz,
+          length: radius - 0.8,
+          doubleSided: true,
+          beamRadius: 0.4,
+          angle: 0,
+          omega: -omega * 1.45,
+          accel: 0,
+          maxOmega: Math.abs(omega * 1.45),
+          knockback: 13.5,
+          mesh: sm,
+        });
+      }
+    };
+
+    // Section 1: 3 Ascending Giant Fans (Z = -18, -32, -42)
+    addGiantFan(-4.5, 0.4, -18, 7.2, 0.95, 0x14b8a6);
+    addGiantFan(4.8, 1.1, -30, 7.2, -1.05, 0x38bdf8);
+    addGiantFan(-3.5, 1.8, -41, 7.0, 1.1, 0x0ea5e9);
+
+    // Mid Checkpoint Bridge 1 (Y = 2.5, Z = -52)
+    addBoxPlatform('bf_mid1', 0, 2.5, -52, 20, 2, 10, 0xf8fafc, {
+      tex: gridTex,
+      repeat: [5, 2],
+      railSides: true,
+    });
+
+    // Section 2: Twin Parallel Giant Fans + Sweeper Fan (Z = -65, -78, -89)
+    addGiantFan(-6.2, 3.2, -65, 6.8, -1.15, 0xf59e0b);
+    addGiantFan(6.2, 3.2, -65, 6.8, 1.15, 0xf59e0b);
+    addGiantFan(0, 4.1, -78, 7.6, 1.2, 0xec4899, true);
+    addGiantFan(-4.5, 4.8, -89, 6.8, -1.15, 0x14b8a6);
+    addGiantFan(4.5, 4.8, -89, 6.8, 1.15, 0x14b8a6);
+
+    // Mid Checkpoint Bridge 2 (Y = 5.4, Z = -100)
+    addBoxPlatform('bf_mid2', 0, 5.4, -100, 20, 2, 9, 0xf8fafc, {
+      tex: gridTex,
+      repeat: [5, 2],
+      railSides: true,
+    });
+
+    // Section 3: Final High-Altitude Fan Ascent (Z = -113, -126, -137)
+    addGiantFan(-4.2, 6.1, -113, 7.2, 1.25, 0x8b5cf6);
+    addGiantFan(4.2, 6.9, -125, 7.2, -1.3, 0x38bdf8, true);
+    addGiantFan(0, 7.6, -136, 7.4, 1.1, 0x10b981);
+
+    // Sky Finish Deck (Y = 8.0, Z = -150)
+    addBoxPlatform('bf_finish', 0, 8.0, -150, 24, 2, 16, 0xf8fafc, {
+      tex: finishTex,
+      repeat: [6, 4],
+      railSides: true,
+    });
+    const bfFinishArch = createArchway(21, 9.5, 0xf59e0b, true, maxAnisotropy);
+    bfFinishArch.position.set(0, 8.0, -147);
+    group.add(bfFinishArch);
+
+    addPowerUp('jump', 0, 3.9, -52);
+    addPowerUp('shield', 0, 5.6, -78);
+    addPowerUp('speed', 0, 6.8, -100);
+    addPowerUp('star', 0, 9.1, -136);
+  } else if (stageId === 'tundra_run') {
+    // Season 3: Tundra Run — Frosty jump pads, icy turntables, and tumbling giant snowballs!
+    finishZ = -146;
+    killY = -12;
+    arenaCenter.set(0, 3, -70);
+    arenaRadius = 86;
+    skyTopHex = 0x60a5fa;
+    skyFogHex = 0xeff6ff;
+    introCamStart.set(18, 28, -140);
+    introCamEnd.set(0, 14, 18);
+    introCamLookAt.set(0, 3, -48);
+
+    addArenaBackdrop(group, -70, 1);
+
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 5; c++) {
+        spawnPoints.push(new THREE.Vector3((c - 2) * 2.5, 0.1, 6.0 - r * 2.2));
+      }
+    }
+    checkpoints.push(
+      { z: 0, x: 0, y: 0.2 },
+      { z: -42, x: 0, y: 0.3 },
+      { z: -80, x: 0, y: 0.3 }
+    );
+
+    const iceTex = createTrackSurfaceTexture('#e0f2fe', '#7dd3fc', 'grid', maxAnisotropy);
+
+    // Start Frost Plaza
+    addBoxPlatform('tr_start', 0, 0, 1, 20, 2, 16, 0xe0f2fe, {
+      tex: iceTex,
+      repeat: [5, 4],
+      railSides: true,
+    });
+    const trStartArch = createArchway(18, 8.5, 0x3b82f6, false, maxAnisotropy);
+    trStartArch.position.set(0, 0, -6.5);
+    group.add(trStartArch);
+
+    // Section 1: Springy Snow-Flinger Jump Pads & Icy Bumpers (Z = -10 to -40)
+    addBoxPlatform('tr_ice1', 0, 0, -24, 20, 2, 28, 0xbae6fd, {
+      tex: iceTex,
+      repeat: [5, 6],
+      railSides: true,
+    });
+    addBoxPlatform('tr_pad_l', -5.5, 0.35, -16, 5.2, 0.7, 5.2, 0xf43f5e, {
+      bouncy: true,
+      bounceVelocity: 16.5,
+    });
+    addBoxPlatform('tr_pad_r', 5.5, 0.35, -16, 5.2, 0.7, 5.2, 0xf43f5e, {
+      bouncy: true,
+      bounceVelocity: 16.5,
+    });
+    const trBumpers: [number, number, number][] = [
+      [0, -19, 0x38bdf8],
+      [-5.2, -28, 0xf59e0b],
+      [5.2, -28, 0xf59e0b],
+      [0, -34, 0x818cf8],
+    ];
+    for (const [bx, bz, col] of trBumpers) {
+      const bm = createBumperMesh(1.35, 2.3, col);
+      bm.position.set(bx, 0, bz);
+      group.add(bm);
+      bumpers.push({ x: bx, y: 0, z: bz, radius: 1.4, height: 2.3, impulse: 14, pulseTimer: 0, mesh: bm });
+    }
+
+    // Checkpoint 1 Deck (Z = -42)
+    addBoxPlatform('tr_mid1', 0, 0, -43, 20, 2, 10, 0xf8fafc, {
+      tex: iceTex,
+      repeat: [5, 2],
+      railSides: true,
+    });
+
+    // Section 2: Spinning Ice Discs (Z = -55, -67)
+    const iceDiscs: [number, number, number, number][] = [
+      [-4.6, -55, 7.0, 1.35],
+      [4.6, -67, 7.0, -1.45],
+    ];
+    iceDiscs.forEach(([tx, tz, rad, omega]) => {
+      const discGroup = new THREE.Group();
+      discGroup.position.set(tx, -0.5, tz);
+      const cyl = new THREE.Mesh(
+        new THREE.CylinderGeometry(rad, rad * 1.03, 1.0, 26),
+        new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.2, metalness: 0.12 })
+      );
+      cyl.receiveShadow = true;
+      cyl.castShadow = true;
+      discGroup.add(cyl);
+      const snowMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.45 });
+      for (let s = 0; s < 3; s++) {
+        const spoke = new THREE.Mesh(new THREE.BoxGeometry(rad * 1.85, 0.1, 0.75), snowMat);
+        spoke.position.y = 0.52;
+        spoke.rotation.y = (s * Math.PI) / 3;
+        discGroup.add(spoke);
+      }
+      group.add(discGroup);
+      turntables.push({ x: tx, y: 0, z: tz, radius: rad, h: 1.0, omega, angle: 0, mesh: discGroup });
+    });
+
+    // Checkpoint 2 Deck (Z = -80)
+    addBoxPlatform('tr_mid2', 0, 0, -80, 20, 2, 10, 0xf8fafc, {
+      tex: iceTex,
+      repeat: [5, 2],
+      railSides: true,
+    });
+
+    // Section 3: Giant Rolling Snowball Mountain Slope (Z = -85 to -138, Y = 0 -> Y = 7.2)
+    addBoxPlatform('tr_snow_slope', 0, 3.6, -112, 20, 2, 54, 0xe0f2fe, {
+      tex: iceTex,
+      repeat: [5, 12],
+      slopeZ: 7.2,
+      railSides: true,
+    });
+
+    // 5 Giant Rolling Snowballs cascading down the icy slope!
+    const snowballGeo = new THREE.IcosahedronGeometry(2.1, 1);
+    const snowballMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.55,
+      metalness: 0.04,
+    });
+    const snowballLanes: { x: number; speed: number; phase: number }[] = [
+      { x: -6.8, speed: 15.5, phase: 0.0 },
+      { x: -3.2, speed: 17.5, phase: 0.35 },
+      { x: 0.4, speed: 16.0, phase: 0.7 },
+      { x: 4.0, speed: 18.0, phase: 0.18 },
+      { x: 7.0, speed: 15.0, phase: 0.55 },
+    ];
+    snowballLanes.forEach((lane, idx) => {
+      const sb = new THREE.Group();
+      const sphere = new THREE.Mesh(snowballGeo, snowballMat);
+      sphere.castShadow = true;
+      sb.add(sphere);
+      const band = new THREE.Mesh(
+        new THREE.TorusGeometry(2.08, 0.14, 6, 16),
+        new THREE.MeshStandardMaterial({ color: 0x93c5fd, roughness: 0.3 })
+      );
+      sb.add(band);
+      sb.position.set(lane.x, 8.8, -137);
+      group.add(sb);
+
+      rollingHazards.push({
+        id: `snowball_${idx}`,
+        x: lane.x,
+        y: 8.8,
+        z: -137,
+        radius: 2.15,
+        startZ: -137,
+        endZ: -86,
+        startY: 7.2,
+        endY: 0.0,
+        speed: lane.speed,
+        phase: lane.phase,
+        impulse: 15.5,
+        mesh: sb,
+      });
+    });
+
+    // Summit Finish Ice Deck (Y = 7.2, Z = -148)
+    addBoxPlatform('tr_finish', 0, 7.2, -148, 24, 2, 18, 0xf8fafc, {
+      tex: finishTex,
+      repeat: [6, 4],
+      railSides: true,
+    });
+    const trFinishArch = createArchway(21, 9.5, 0x3b82f6, true, maxAnisotropy);
+    trFinishArch.position.set(0, 7.2, -144.5);
+    group.add(trFinishArch);
+
+    addPowerUp('speed', 0, 1.35, -43);
+    addPowerUp('shield', 0, 1.35, -80);
+    addPowerUp('jump', -6.0, 4.9, -110);
+    addPowerUp('star', 6.0, 5.2, -116);
+  } else if (stageId === 'lily_leapers') {
+    // Season 5: Lily Leapers — Chain bouncy giant lily-pad drums up a tropical jungle temple!
+    finishZ = -146;
+    killY = -12;
+    arenaCenter.set(0, 5, -70);
+    arenaRadius = 86;
+    skyTopHex = 0x34d399;
+    skyFogHex = 0xd1fae5;
+    introCamStart.set(-18, 28, -140);
+    introCamEnd.set(0, 14, 18);
+    introCamLookAt.set(0, 5, -45);
+
+    addArenaBackdrop(group, -70, 1);
+
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 5; c++) {
+        spawnPoints.push(new THREE.Vector3((c - 2) * 2.5, 0.1, 6.0 - r * 2.2));
+      }
+    }
+    checkpoints.push(
+      { z: 0, x: 0, y: 0.2 },
+      { z: -50, x: 0, y: 3.3 },
+      { z: -98, x: 0, y: 6.8 }
+    );
+
+    // Helper to build a giant stylized bouncy lily-pad drum platform
+    const addLilyDrum = (
+      id: string,
+      lx: number,
+      lyTop: number,
+      lz: number,
+      size: number,
+      bounceVel = 17.5,
+      colorHex = 0x22c55e
+    ) => {
+      const container = new THREE.Group();
+      container.position.set(lx, lyTop - 0.65, lz);
+
+      const pad = new THREE.Mesh(
+        new THREE.CylinderGeometry(size * 0.52, size * 0.48, 1.3, 20),
+        new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.35, metalness: 0.06 })
+      );
+      pad.castShadow = true;
+      pad.receiveShadow = true;
+      container.add(pad);
+
+      // Vibrant pink bouncy drum center cushion
+      const drum = new THREE.Mesh(
+        new THREE.CylinderGeometry(size * 0.34, size * 0.36, 0.3, 18),
+        new THREE.MeshStandardMaterial({
+          color: 0xf472b6,
+          emissive: 0xdb2777,
+          emissiveIntensity: 0.22,
+          roughness: 0.28,
+        })
+      );
+      drum.position.y = 0.62;
+      container.add(drum);
+
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(size * 0.36, 0.14, 8, 22),
+        new THREE.MeshStandardMaterial({ color: 0xfef08a, roughness: 0.3 })
+      );
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = 0.72;
+      container.add(ring);
+
+      group.add(container);
+      platforms.push({
+        id,
+        x: lx,
+        y: lyTop - 0.65,
+        z: lz,
+        w: size,
+        h: 1.3,
+        d: size,
+        baseX: lx,
+        baseY: lyTop - 0.65,
+        baseZ: lz,
+        bouncy: true,
+        bounceVelocity: bounceVel,
+        mesh: container,
+      });
+    };
+
+    // Jungle Start Deck
+    addBoxPlatform('ll_start', 0, 0, 1, 20, 2, 16, 0xfef3c7, {
+      tex: gridTex,
+      repeat: [5, 4],
+      railSides: true,
+    });
+    const llStartArch = createArchway(18, 8.5, 0x22c55e, false, maxAnisotropy);
+    llStartArch.position.set(0, 0, -6.5);
+    group.add(llStartArch);
+
+    // Section 1: Wide Triple-Lane Lily Pad Bounce Meadow (Z = -14 to -44)
+    addLilyDrum('ll_1a', -6.2, 0.2, -15, 6.2, 17.5);
+    addLilyDrum('ll_1b', 0, 0.2, -15, 6.2, 17.5, 0x10b981);
+    addLilyDrum('ll_1c', 6.2, 0.2, -15, 6.2, 17.5);
+
+    addLilyDrum('ll_2a', -4.2, 1.2, -26, 6.4, 18.0, 0x16a34a);
+    addLilyDrum('ll_2b', 4.2, 1.2, -26, 6.4, 18.0, 0x16a34a);
+
+    addLilyDrum('ll_3a', -6.5, 2.2, -37, 6.2, 18.2);
+    addLilyDrum('ll_3b', 0, 2.2, -37, 6.5, 18.5, 0x10b981);
+    addLilyDrum('ll_3c', 6.5, 2.2, -37, 6.2, 18.2);
+
+    // Mid Checkpoint Temple 1 (Y = 3.0, Z = -50)
+    addBoxPlatform('ll_mid1', 0, 3.0, -50, 20, 2, 11, 0xfef3c7, {
+      tex: gridTex,
+      repeat: [5, 3],
+      railSides: true,
+    });
+
+    // Section 2: Twin Bouncing Lily Archways + Jungle Pendulum (Z = -61 to -91)
+    addLilyDrum('ll_4a', -5.6, 3.4, -62, 6.4, 18.5);
+    addLilyDrum('ll_4b', 5.6, 3.4, -62, 6.4, 18.5);
+    addLilyDrum('ll_5a', 0, 4.4, -74, 7.2, 19.0, 0x10b981);
+    addLilyDrum('ll_6a', -5.4, 5.4, -85, 6.5, 18.8);
+    addLilyDrum('ll_6b', 5.4, 5.4, -85, 6.5, 18.8);
+
+    // Jungle Totem Pendulum above Z = -74
+    const llGantry = createArchway(17.5, 11.5, 0x92400e, false, maxAnisotropy);
+    llGantry.position.set(0, 4.4, -74);
+    group.add(llGantry);
+    const llPivot = new THREE.Group();
+    llPivot.position.set(0, 15.8, -74);
+    const llRope = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.15, 0.15, 8.6, 8),
+      new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.7 })
+    );
+    llRope.position.y = -4.3;
+    const llBall = new THREE.Mesh(
+      new THREE.SphereGeometry(1.7, 16, 12),
+      new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.35 })
+    );
+    llBall.position.y = -8.6;
+    llBall.castShadow = true;
+    llPivot.add(llRope, llBall);
+    group.add(llPivot);
+    pendulums.push({
+      pivotX: 0,
+      pivotY: 15.8,
+      pivotZ: -74,
+      ropeLen: 8.6,
+      ballRadius: 1.75,
+      maxAngle: 0.72,
+      speed: 1.85,
+      phase: 0,
+      curX: 0,
+      curY: 7.2,
+      curZ: -74,
+      pivotGroup: llPivot,
+    });
+
+    // Mid Checkpoint Temple 2 (Y = 6.5, Z = -98)
+    addBoxPlatform('ll_mid2', 0, 6.5, -98, 20, 2, 10, 0xfef3c7, {
+      tex: gridTex,
+      repeat: [5, 2],
+      railSides: true,
+    });
+
+    // Section 3: 3-Step Golden Waterfall Lily Ascent (Z = -110, -122, -133)
+    addLilyDrum('ll_7a', -5.2, 7.2, -110, 6.5, 19.2);
+    addLilyDrum('ll_7b', 5.2, 7.2, -110, 6.5, 19.2);
+    addLilyDrum('ll_8a', 0, 8.6, -122, 7.0, 19.6, 0x10b981);
+    addLilyDrum('ll_9a', -4.2, 9.8, -133, 6.4, 19.0);
+    addLilyDrum('ll_9b', 4.2, 9.8, -133, 6.4, 19.0);
+
+    // Golden Temple Summit Finish (Y = 10.6, Z = -148)
+    addBoxPlatform('ll_finish', 0, 10.6, -148, 24, 2, 18, 0xf8fafc, {
+      tex: finishTex,
+      repeat: [6, 4],
+      railSides: true,
+    });
+    const llFinishArch = createArchway(21, 9.5, 0xf59e0b, true, maxAnisotropy);
+    llFinishArch.position.set(0, 10.6, -144.5);
+    group.add(llFinishArch);
+
+    addPowerUp('speed', 0, 4.4, -50);
+    addPowerUp('shield', 0, 7.9, -98);
+    addPowerUp('star', 0, 11.2, -122);
+  } else if (stageId === 'starchart_highway') {
+    // Season S2: Space Highway — Neon turbo lanes, gliding hover-shuttles, and cosmic laser sweepers!
+    finishZ = -152;
+    killY = -12;
+    arenaCenter.set(0, 2, -74);
+    arenaRadius = 90;
+    skyTopHex = 0x312e81;
+    skyFogHex = 0x4338ca;
+    introCamStart.set(18, 28, -146);
+    introCamEnd.set(0, 14, 18);
+    introCamLookAt.set(0, 2, -52);
+
+    addArenaBackdrop(group, -74, 1.05);
+
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 5; c++) {
+        spawnPoints.push(new THREE.Vector3((c - 2) * 2.5, 0.1, 6.0 - r * 2.2));
+      }
+    }
+    checkpoints.push(
+      { z: 0, x: 0, y: 0.2 },
+      { z: -48, x: 0, y: 0.3 },
+      { z: -98, x: 0, y: 2.3 }
+    );
+
+    const spaceTex = createTrackSurfaceTexture('#1e1b4b', '#818cf8', 'grid', maxAnisotropy);
+    const neonBoostTex = createTrackSurfaceTexture('#06b6d4', '#cffafe', 'chevron', maxAnisotropy);
+
+    // Spaceport Start Pad
+    addBoxPlatform('sh_start', 0, 0, 1, 20, 2, 16, 0x1e1b4b, {
+      tex: spaceTex,
+      repeat: [5, 4],
+      railSides: true,
+    });
+    const shStartArch = createArchway(18, 8.5, 0x22d3ee, false, maxAnisotropy);
+    shStartArch.position.set(0, 0, -6.5);
+    group.add(shStartArch);
+
+    // Section 1: Twin Hyperspace Turbo Boost Lanes with Neon Bumpers (Z = -10 to -42)
+    addBoxPlatform('sh_turbo_l', -5.6, 0, -26, 6.8, 1.8, 32, 0x06b6d4, {
+      tex: neonBoostTex,
+      repeat: [1, 6],
+      conveyorZ: -9.0,
+    });
+    addBoxPlatform('sh_turbo_r', 5.6, 0, -26, 6.8, 1.8, 32, 0x06b6d4, {
+      tex: neonBoostTex,
+      repeat: [1, 6],
+      conveyorZ: -9.0,
+    });
+    const shBumpers: [number, number, number][] = [
+      [-5.6, -18, 0xf472b6],
+      [5.6, -24, 0xf472b6],
+      [-5.6, -32, 0xfbbf24],
+      [5.6, -36, 0xfbbf24],
+    ];
+    for (const [bx, bz, col] of shBumpers) {
+      const bm = createBumperMesh(1.3, 2.2, col);
+      bm.position.set(bx, 0, bz);
+      group.add(bm);
+      bumpers.push({ x: bx, y: 0, z: bz, radius: 1.35, height: 2.2, impulse: 14, pulseTimer: 0, mesh: bm });
+    }
+
+    // Mid Station 1 (Z = -48)
+    addBoxPlatform('sh_mid1', 0, 0, -49, 20, 2, 11, 0x1e1b4b, {
+      tex: spaceTex,
+      repeat: [5, 3],
+      railSides: true,
+    });
+
+    // Section 2: Gliding Hover-Shuttles across Cosmic Void (Z = -60 to -90)
+    addBoxPlatform('sh_hover1', 0, 0.4, -61, 10.5, 1.4, 9, 0x818cf8, {
+      movingX: { amp: 5.5, speed: 1.55, phase: 0 },
+    });
+    addBoxPlatform('sh_hover2', 0, 1.0, -73, 10.5, 1.4, 9, 0xec4899, {
+      movingX: { amp: 5.5, speed: 1.75, phase: Math.PI },
+    });
+    addBoxPlatform('sh_hover3', 0, 1.6, -85, 10.5, 1.4, 9, 0x22d3ee, {
+      movingX: { amp: 5.2, speed: 1.65, phase: Math.PI * 0.5 },
+    });
+
+    // Mid Station 2 + Jump Launchers (Y = 2.0, Z = -98)
+    addBoxPlatform('sh_mid2', 0, 2.0, -98, 20, 2, 10, 0x1e1b4b, {
+      tex: spaceTex,
+      repeat: [5, 2],
+      railSides: true,
+    });
+
+    // Section 3: Twin Cosmic Laser Sweeper Deck + Turbo Final Sprint (Z = -105 to -146)
+    addBoxPlatform('sh_laser_deck', 0, 2.0, -124, 20, 2, 38, 0x312e81, {
+      tex: spaceTex,
+      repeat: [5, 8],
+      railSides: true,
+    });
+    const shLasers: [number, number, number][] = [
+      [-4.6, -112, 2.2],
+      [4.6, -122, -2.35],
+      [0, -133, 2.45],
+    ];
+    for (const [sx, sz, omega] of shLasers) {
+      const sm = createSweeperMesh(5.8, true, 0.36, 0x22d3ee);
+      sm.position.set(sx, 2.78, sz);
+      group.add(sm);
+      sweepers.push({
+        x: sx,
+        y: 2.78,
+        z: sz,
+        length: 5.8,
+        doubleSided: true,
+        beamRadius: 0.4,
+        angle: sx * 0.5,
+        omega,
+        accel: 0,
+        maxOmega: Math.abs(omega),
+        knockback: 14.5,
+        mesh: sm,
+      });
+    }
+
+    // Cosmic Starlight Finish Deck (Y = 2.0, Z = -154)
+    addBoxPlatform('sh_finish', 0, 2.0, -154, 24, 2, 18, 0xf8fafc, {
+      tex: finishTex,
+      repeat: [6, 4],
+      railSides: true,
+    });
+    const shFinishArch = createArchway(21, 9.5, 0x22d3ee, true, maxAnisotropy);
+    shFinishArch.position.set(0, 2.0, -150.5);
+    group.add(shFinishArch);
+
+    addPowerUp('speed', 0, 1.35, -49);
+    addPowerUp('jump', 0, 3.35, -98);
+    addPowerUp('shield', 0, 3.35, -117);
+    addPowerUp('star', 0, 3.35, -138);
   } else if (stageId === 'hex_drop') {
     finishZ = null;
     killY = -8.5;
@@ -2564,6 +3803,10 @@ export function buildStage(
     pendulums,
     hexTiles,
     hexMesh,
+    doors,
+    tipToeTiles,
+    rollingHazards,
+    slimeHazard,
     rings,
     powerUps,
     quizGates,
@@ -2994,6 +4237,7 @@ export function buildLobbyPlazaStage(maxAnisotropy = 4): LobbyPlazaBuildResult {
   ];
   balloonConfigs.forEach(([bx, by, bz, primary, stripe], idx) => {
     const bGroup = createHotAirBalloon(primary, stripe);
+    bGroup.userData.isDecor = true;
     bGroup.position.set(bx, by, bz);
     group.add(bGroup);
     balloons.push({ group: bGroup, baseY: by, phase: idx * 1.15 });

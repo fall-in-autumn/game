@@ -21,7 +21,9 @@ import {
   CharacterAppearance,
   DEFAULT_APPEARANCE,
   DEFAULT_MATCH_CONFIG,
+  detectRecommendedGraphicsQuality,
   GamePhase,
+  GraphicsQuality,
   HudSnapshot,
   MatchConfig,
   RoundSummary,
@@ -32,12 +34,34 @@ import { BgmVolumeControl } from './components/BgmVolumeControl';
 import { ClassroomPanel } from './components/ClassroomPanel';
 import { ControlsModal } from './components/ControlsModal';
 import { GameHud } from './components/GameHud';
+import { GraphicsQualityControl } from './components/GraphicsQualityControl';
 import { LeaderboardModal } from './components/LeaderboardModal';
 import { QuizGateModal } from './components/QuizGateModal';
 import { RoundResultOverlay } from './components/RoundResultOverlay';
 import { WardrobeModal } from './components/WardrobeModal';
 
 const LOCAL_STORAGE_KEY = 'tumble_royale_guest_v1';
+const GRAPHICS_STORAGE_KEY = 'tumble_royale_graphics_v1';
+
+function loadGraphicsQuality(): GraphicsQuality {
+  try {
+    const saved = localStorage.getItem(GRAPHICS_STORAGE_KEY);
+    if (saved === 'low' || saved === 'medium' || saved === 'high') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return detectRecommendedGraphicsQuality();
+}
+
+function saveGraphicsQuality(quality: GraphicsQuality): void {
+  try {
+    localStorage.setItem(GRAPHICS_STORAGE_KEY, quality);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 interface GuestStore {
   displayName: string;
@@ -177,6 +201,10 @@ export default function App() {
   const [muted, setMuted] = useState(false);
   const [bgmEnabled, setBgmEnabled] = useState(true);
   const [bgmVolume, setBgmVolume] = useState<number>(() => soundEngine.getBgmVolume());
+  const [graphicsQuality, setGraphicsQuality] = useState<GraphicsQuality>(() =>
+    loadGraphicsQuality()
+  );
+  const initialGraphicsQualityRef = useRef<GraphicsQuality>(graphicsQuality);
   const [lobbyPanelCollapsed, setLobbyPanelCollapsed] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [syncingResult, setSyncingResult] = useState(false);
@@ -516,7 +544,8 @@ export default function App() {
           }
         },
         onWebglContextLost: () => setWebglLost(true),
-      }
+      },
+      initialGraphicsQualityRef.current
     );
 
     engineRef.current = engine;
@@ -715,7 +744,12 @@ export default function App() {
   );
 
   const handleWardrobeLive = useCallback((app: CharacterAppearance, name: string) => {
-    engineRef.current?.updatePlayerProfile(app, name);
+    engineRef.current?.setWardrobePreviewProfile(app, name);
+  }, []);
+
+  const handleWardrobeClose = useCallback(() => {
+    engineRef.current?.setWardrobePreviewProfile(null);
+    setActiveModal('none');
   }, []);
 
   const handleWardrobeSave = useCallback(
@@ -744,10 +778,12 @@ export default function App() {
           saveGuestStore(nextGuest);
           setGuestStore(nextGuest);
         }
-        engineRef.current?.updatePlayerProfile(cleanApp, cleanName);
         if (roomRef.current) {
+          roomNicknameLockRef.current = cleanName;
           roomClientRef.current?.updateProfile(cleanName, cleanApp);
         }
+        engineRef.current?.setWardrobePreviewProfile(null);
+        engineRef.current?.updatePlayerProfile(cleanApp, cleanName);
       } finally {
         setSavingProfile(false);
       }
@@ -779,6 +815,13 @@ export default function App() {
     setBgmVolume(soundEngine.getBgmVolume());
     setBgmEnabled(soundEngine.isBgmEnabled());
   };
+
+  const handleChangeGraphicsQuality = useCallback((next: GraphicsQuality) => {
+    soundEngine.playClick();
+    setGraphicsQuality(next);
+    saveGraphicsQuality(next);
+    engineRef.current?.setGraphicsQuality(next);
+  }, []);
 
   const updateLobbyJoy = (clientX: number, clientY: number) => {
     const el = lobbyJoyBaseRef.current;
@@ -839,8 +882,8 @@ export default function App() {
             </span>
           </div>
 
-          {/* Zone 2: 4 Clean Single-Line Nav Links + Sound Toggle */}
-          <nav className="hud-panel pointer-events-auto hidden items-center gap-6 rounded-xl px-5 py-2.5 text-sm font-semibold text-slate-200 md:flex">
+          {/* Zone 2: 4 Clean Single-Line Nav Links + Graphics Quality + Sound Toggle */}
+          <nav className="hud-panel pointer-events-auto hidden items-center gap-4 rounded-xl px-4 py-2.5 text-sm font-semibold text-slate-200 md:flex lg:gap-5 lg:px-5">
             <button
               type="button"
               onClick={() => {
@@ -881,6 +924,11 @@ export default function App() {
             >
               조작법
             </button>
+            <div className="h-4 w-px bg-white/15 shrink-0" aria-hidden="true" />
+            <GraphicsQualityControl
+              quality={graphicsQuality}
+              onChange={handleChangeGraphicsQuality}
+            />
             <div className="h-4 w-px bg-white/15 shrink-0" aria-hidden="true" />
             <BgmVolumeControl
               bgmEnabled={bgmEnabled}
@@ -930,8 +978,8 @@ export default function App() {
 
       {/* Mobile Secondary Quick Nav Strip (Only < md in Lobby) */}
       {isLobby && (
-        <div className="pointer-events-auto fixed inset-x-0 top-16 z-20 flex justify-center px-4 md:hidden">
-          <div className="hud-panel flex items-center gap-4 rounded-xl px-4 py-1.5 text-xs font-semibold text-slate-200">
+        <div className="pointer-events-auto fixed inset-x-0 top-16 z-20 flex justify-center px-3 md:hidden">
+          <div className="hud-panel flex flex-wrap items-center justify-center gap-3 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-200">
             <button type="button" onClick={() => setActiveModal('wardrobe')}>
               옷장
             </button>
@@ -944,6 +992,11 @@ export default function App() {
             <button type="button" onClick={() => setActiveModal('controls')}>
               조작법
             </button>
+            <GraphicsQualityControl
+              compact
+              quality={graphicsQuality}
+              onChange={handleChangeGraphicsQuality}
+            />
             <BgmVolumeControl
               bgmEnabled={bgmEnabled}
               bgmVolume={bgmVolume}
@@ -1104,6 +1157,8 @@ export default function App() {
           onToggleBgm={toggleBgm}
           onChangeBgmVolume={handleBgmVolumeChange}
           onToggleMute={toggleMute}
+          graphicsQuality={graphicsQuality}
+          onChangeGraphicsQuality={handleChangeGraphicsQuality}
           onExitMatch={handleBackToLobby}
           onTouchMove={(x, z) => engineRef.current?.setTouchInput(x, z)}
           onJump={() => engineRef.current?.triggerPlayerJump()}
@@ -1140,17 +1195,20 @@ export default function App() {
       )}
 
       {/* Modals */}
-      {activeModal === 'wardrobe' && isLobby && (
-        <WardrobeModal
-          appearance={currentAppearance}
-          displayName={currentDisplayName}
-          isSignedIn={Boolean(user)}
-          saving={savingProfile}
-          onChangeLive={handleWardrobeLive}
-          onSave={handleWardrobeSave}
-          onClose={() => setActiveModal('none')}
-        />
-      )}
+      {activeModal === 'wardrobe' && isLobby && (() => {
+        const myRoomMember = room?.members.find((m) => m.clientId === myClientId);
+        return (
+          <WardrobeModal
+            appearance={myRoomMember ? myRoomMember.appearance : currentAppearance}
+            displayName={myRoomMember ? myRoomMember.nickname : currentDisplayName}
+            isSignedIn={Boolean(user)}
+            saving={savingProfile}
+            onChangeLive={handleWardrobeLive}
+            onSave={handleWardrobeSave}
+            onClose={handleWardrobeClose}
+          />
+        );
+      })()}
 
       {(activeModal === 'leaderboard' || activeModal === 'history') && (
         <LeaderboardModal

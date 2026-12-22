@@ -4,6 +4,13 @@ import { cloneDefaultQuizQuestions } from './quizData';
 export type StageId =
   | 'obstacle_sprint'
   | 'whirly_seesaw'
+  | 'door_dash'
+  | 'tip_toe'
+  | 'slime_climb'
+  | 'big_fans'
+  | 'tundra_run'
+  | 'lily_leapers'
+  | 'starchart_highway'
   | 'hex_drop'
   | 'jump_sweeper'
   | 'crown_blitz'
@@ -42,6 +49,76 @@ export const STAGES: StageMeta[] = [
     description: '기울어지는 시소 발판과 회전 원반, 점프 패드 위에서 균형을 유지하며 완주하세요.',
     durationSec: 70,
     accentHex: '#fb923c',
+  },
+  {
+    id: 'door_dash',
+    name: '문으로 돌진',
+    subtitle: '시즌 1 · Door Dash',
+    category: 'race',
+    categoryLabel: '레이스 · S1',
+    description: '수많은 컬러 문 중 부서지는 진짜 문을 찾아 돌파하고 마지막 슬라이드로 결승선에 골인하세요.',
+    durationSec: 65,
+    accentHex: '#f43f5e',
+  },
+  {
+    id: 'tip_toe',
+    name: '살금살금 퍼즐',
+    subtitle: '시즌 1·S3 · Tip Toe',
+    category: 'race',
+    categoryLabel: '레이스 · S1',
+    description: '공중 발판 속에 숨겨진 진짜 길을 찾아내세요! 가짜 타일은 밟으면 사라지고 진짜 타일은 황금빛으로 빛납니다.',
+    durationSec: 70,
+    accentHex: '#eab308',
+  },
+  {
+    id: 'slime_climb',
+    name: '슬라임 오르기',
+    subtitle: '시즌 1·4 · Slime Climb',
+    category: 'race',
+    categoryLabel: '레이스 · S1',
+    description: '아래에서 차오르는 네온 핑크 슬라임을 피해 다층 장애물 산맥을 정복하고 정상 결승선에 오르세요.',
+    durationSec: 75,
+    accentHex: '#ec4899',
+  },
+  {
+    id: 'big_fans',
+    name: '대형 선풍기',
+    subtitle: '시즌 2 · Big Fans',
+    category: 'race',
+    categoryLabel: '레이스 · S2',
+    description: '하늘 위 거대한 회전 선풍기 날개 사이를 점프로 건너뛰며 상공 결승선까지 돌파하세요.',
+    durationSec: 70,
+    accentHex: '#14b8a6',
+  },
+  {
+    id: 'tundra_run',
+    name: '툰드라 런',
+    subtitle: '시즌 3 · Tundra Run',
+    category: 'race',
+    categoryLabel: '레이스 · S3',
+    description: '빙판 점프 패드와 회전 얼음 원반을 지나, 굴러오는 거대 눈덩이를 피해 설산 정상에 도달하세요.',
+    durationSec: 70,
+    accentHex: '#60a5fa',
+  },
+  {
+    id: 'lily_leapers',
+    name: '정글 바운스',
+    subtitle: '시즌 5 · Lily Leapers',
+    category: 'race',
+    categoryLabel: '레이스 · S5',
+    description: '통통 튀는 거대 연잎 드럼을 연속으로 밟고 정글 신전 정상까지 경쾌하게 도약하세요.',
+    durationSec: 70,
+    accentHex: '#22c55e',
+  },
+  {
+    id: 'starchart_highway',
+    name: '우주 고속도로',
+    subtitle: '시즌 S2 · Space Highway',
+    category: 'race',
+    categoryLabel: '레이스 · S2',
+    description: '네온 터보 벨트와 공중 호버 발판, 레이저 스위퍼가 펼쳐진 은하수 고속도로를 질주하세요.',
+    durationSec: 70,
+    accentHex: '#818cf8',
   },
   {
     id: 'hex_drop',
@@ -134,6 +211,53 @@ export function isKnockoutMode(mode: GameMode): boolean {
   );
 }
 export type StagePickMode = 'random' | 'manual';
+export type GraphicsQuality = 'low' | 'medium' | 'high';
+
+export const GRAPHICS_QUALITY_OPTIONS: {
+  id: GraphicsQuality;
+  label: string;
+  shortLabel: string;
+  description: string;
+}[] = [
+  {
+    id: 'low',
+    label: '저사양',
+    shortLabel: '저',
+    description: '크롬북·구형 기기 추천 (그림자·반사 끄기, 해상도 경량화)',
+  },
+  {
+    id: 'medium',
+    label: '중사양',
+    shortLabel: '중',
+    description: '일반 노트북·태블릿 균형 모드 (표준 해상도·경량 그림자)',
+  },
+  {
+    id: 'high',
+    label: '고사양',
+    shortLabel: '고',
+    description: '고화질 모드 (고해상도·부드러운 그림자·전체 효과)',
+  },
+];
+
+export function detectRecommendedGraphicsQuality(): GraphicsQuality {
+  if (typeof navigator === 'undefined') return 'medium';
+  const ua = navigator.userAgent || '';
+  const isChromebook = /\bCrOS\b/i.test(ua);
+  const cores = typeof navigator.hardwareConcurrency === 'number' ? navigator.hardwareConcurrency : 4;
+  const mem =
+    'deviceMemory' in navigator && typeof (navigator as { deviceMemory?: number }).deviceMemory === 'number'
+      ? (navigator as { deviceMemory?: number }).deviceMemory!
+      : 8;
+
+  if (isChromebook || (cores <= 4 && mem <= 4)) {
+    return 'low';
+  }
+  if (cores <= 4 || mem <= 4) {
+    return 'medium';
+  }
+  return 'high';
+}
+
 export type PatternType = 'solid' | 'twotone' | 'stripe' | 'star';
 export type VisorStyle = 'classic' | 'happy' | 'cool' | 'wink';
 export type HatType = 'none' | 'crown' | 'cap' | 'antenna' | 'halo' | 'horns';
@@ -292,8 +416,48 @@ export interface QuizHudState {
   wrongAttempts: number;
 }
 
+export interface MinimapRect {
+  x: number;
+  z: number;
+  w: number;
+  d: number;
+  kind: 'normal' | 'boost' | 'hazard' | 'moving' | 'wait' | 'finish';
+}
+
+export interface MinimapCircle {
+  x: number;
+  z: number;
+  r: number;
+  kind: 'turntable' | 'hex' | 'pad' | 'crown';
+}
+
+export interface MinimapCourseData {
+  stageId: StageId;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  rects: MinimapRect[];
+  circles: MinimapCircle[];
+  routePoints: { x: number; z: number }[];
+  finishLine: { x: number; z: number; w: number } | null;
+  crownPoint: { x: number; z: number } | null;
+}
+
+export interface MinimapRunnerDot {
+  id: string;
+  x: number;
+  z: number;
+  yaw: number;
+  isFocus: boolean;
+  color: string;
+  eliminated: boolean;
+  finished: boolean;
+}
+
 export interface HudSnapshot {
   phase: GamePhase;
+  introProgress: number;
   currentRound: number;
   totalRounds: number;
   stageId: StageId;
@@ -317,6 +481,9 @@ export interface HudSnapshot {
   spectateTargetId: string;
   spectatorTargets: SpectatorTargetInfo[];
   quizState: QuizHudState | null;
+  minimapCourse: MinimapCourseData | null;
+  minimapRunners: MinimapRunnerDot[];
+  minimapTargetPoint: { x: number; z: number; label: string } | null;
 }
 
 export interface RoundSummary {
@@ -386,13 +553,21 @@ export function buildPlaylist(config: MatchConfig): StageId[] {
     return ['quiz_relay'];
   }
   const count = config.roundCount;
-  const racePool: StageId[] = ['obstacle_sprint', 'whirly_seesaw'];
-  const survivalPool: StageId[] = ['hex_drop', 'jump_sweeper'];
-  const allPool: StageId[] = [
+  const racePool: StageId[] = [
     'obstacle_sprint',
     'whirly_seesaw',
-    'hex_drop',
-    'jump_sweeper',
+    'door_dash',
+    'tip_toe',
+    'slime_climb',
+    'big_fans',
+    'tundra_run',
+    'lily_leapers',
+    'starchart_highway',
+  ];
+  const survivalPool: StageId[] = ['hex_drop', 'jump_sweeper'];
+  const allPool: StageId[] = [
+    ...racePool,
+    ...survivalPool,
     'crown_blitz',
   ];
 
@@ -417,10 +592,10 @@ export function buildPlaylist(config: MatchConfig): StageId[] {
     return out;
   }
 
-  // Fall Guys Mode-Specific Random Playlists
+  // Fall Guys Mode-Specific Random Playlists (shuffled without immediate repeats)
   if (config.mode === 'race') {
-    const startIdx = Math.floor(Math.random() * racePool.length);
-    return Array.from({ length: count }, (_, i) => racePool[(startIdx + i) % racePool.length]);
+    const shuffled = [...racePool].sort(() => Math.random() - 0.5);
+    return Array.from({ length: count }, (_, i) => shuffled[i % shuffled.length]);
   }
 
   if (config.mode === 'survival') {

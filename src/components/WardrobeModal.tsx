@@ -55,16 +55,26 @@ export const WardrobeModal: React.FC<WardrobeModalProps> = ({
   const [draftName, setDraftName] = useState<string>(displayName);
   const [savedNotice, setSavedNotice] = useState(false);
 
+  const hasUnsavedChanges =
+    draftName !== displayName ||
+    draftApp.bodyColor.toLowerCase() !== appearance.bodyColor.toLowerCase() ||
+    draftApp.pattern !== appearance.pattern ||
+    draftApp.patternColor.toLowerCase() !== appearance.patternColor.toLowerCase() ||
+    draftApp.visorStyle !== appearance.visorStyle ||
+    draftApp.hatType !== appearance.hatType;
+
   const patch = (next: Partial<CharacterAppearance>) => {
     soundEngine.playClick();
     const updated = { ...draftApp, ...next };
     setDraftApp(updated);
+    setSavedNotice(false);
     onChangeLive(updated, draftName);
   };
 
   const handleNameChange = (val: string) => {
     const clipped = val.slice(0, 32);
     setDraftName(clipped);
+    setSavedNotice(false);
     onChangeLive(draftApp, clipped);
   };
 
@@ -82,7 +92,11 @@ export const WardrobeModal: React.FC<WardrobeModalProps> = ({
           <div>
             <h2 className="font-display text-lg font-bold text-white">캐릭터 옷장</h2>
             <p className="text-xs text-slate-400">
-              {isSignedIn ? '변경 사항이 온라인 계정에 저장됩니다' : '로컬에 저장되며 로그인 시 계정에 연동됩니다'}
+              {hasUnsavedChanges
+                ? '미리보기 중 · 저장하지 않고 닫으면 원래 모습으로 돌아갑니다'
+                : isSignedIn
+                  ? '변경 사항이 온라인 계정에 저장됩니다'
+                  : '색상·모자를 누르면 왼쪽 캐릭터에 바로 미리보기가 표시됩니다'}
             </p>
           </div>
           <button
@@ -226,7 +240,7 @@ export const WardrobeModal: React.FC<WardrobeModalProps> = ({
             onClick={onClose}
             className="rounded-xl border border-white/15 px-4 py-2.5 text-xs font-semibold text-slate-300 transition-colors hover:bg-white/5 hover:text-white whitespace-nowrap"
           >
-            닫기
+            {hasUnsavedChanges ? '취소' : '닫기'}
           </button>
           <button
             type="button"
@@ -234,7 +248,7 @@ export const WardrobeModal: React.FC<WardrobeModalProps> = ({
             onClick={handleSave}
             className="flex-1 rounded-xl bg-amber-500 px-4 py-2.5 text-xs font-bold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap"
           >
-            {saving ? '저장 중...' : savedNotice ? '저장 완료' : '커스터마이징 저장'}
+            {saving ? '저장 중...' : savedNotice ? '저장 완료!' : '저장하기'}
           </button>
         </div>
       </div>
