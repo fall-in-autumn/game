@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { LogOut } from 'lucide-react';
+import { Coins, LogOut } from 'lucide-react';
 import {
   auth,
   consumePendingRedirectLogin,
+  flushUserCoins,
   formatAuthError,
   loadOrCreateUserProfile,
   recordMatchOutcome,
@@ -17,6 +18,11 @@ import { soundEngine } from './game/audio';
 import { TumbleGameEngine } from './game/engine';
 import { ClassroomRoomClient } from './game/roomClient';
 import { RoomMatchSettings, RoomSnapshot } from './game/roomTypes';
+import {
+  calculateMatchFinishCoins,
+  sanitizeUnlockedItems,
+  ShopItemDef,
+} from './game/shopCatalog';
 import {
   CharacterAppearance,
   DEFAULT_APPEARANCE,
@@ -72,6 +78,8 @@ interface GuestStore {
   teamWins: number;
   matchesPlayed: number;
   bestRaceMs: number;
+  coins: number;
+  unlockedItems: string[];
 }
 
 type PortalType = 'teacher' | 'student';
@@ -141,6 +149,8 @@ function loadGuestStore(): GuestStore {
         teamWins: Number(parsed.teamWins) || 0,
         matchesPlayed: Number(parsed.matchesPlayed) || 0,
         bestRaceMs: Number(parsed.bestRaceMs) || 0,
+        coins: Math.max(0, Math.trunc(Number(parsed.coins) || 0)),
+        unlockedItems: sanitizeUnlockedItems(parsed.unlockedItems),
       };
     }
   } catch {
@@ -155,6 +165,8 @@ function loadGuestStore(): GuestStore {
     teamWins: 0,
     matchesPlayed: 0,
     bestRaceMs: 0,
+    coins: 0,
+    unlockedItems: [],
   };
 }
 
@@ -209,6 +221,8 @@ export default function App() {
   const [savingProfile, setSavingProfile] = useState(false);
   const [syncingResult, setSyncingResult] = useState(false);
   const [webglLost, setWebglLost] = useState(false);
+  const [unsyncedCoins, setUnsyncedCoins] = useState(0);
+  const [lastMatchEarnedCoins, setLastMatchEarnedCoins] = useState(0);
   const lobbyJoyBaseRef = useRef<HTMLDivElement | null>(null);
   const lobbyJoyActiveRef = useRef(false);
 
@@ -221,6 +235,8 @@ export default function App() {
   const phaseRef = useRef<GamePhase>('lobby');
   const matchBestRaceMsRef = useRef<number | null>(null);
   const matchRoundsQualifiedRef = useRef<number>(0);
+  const sessionQuizCoinsRef = useRef<number>(0);
+  const unsyncedCoinsRef = useRef<number>(0);
 
   useEffect(() => {
     soloConfigRef.current = soloConfig;
@@ -270,6 +286,8 @@ export default function App() {
     : guestStore.appearance;
 
   const currentDisplayName = profile ? profile.displayName : guestStore.displayName;
+  const currentCoins = profile ? (profile.coins || 0) + unsyncedCoins : guestStore.coins;
+  const currentUnlockedItems = profile ? profile.unlockedItems || [] : guestStore.unlockedItems;
   const isRoomHost = Boolean(room && myClientId && room.hostClientId === myClientId);
   const portal = routeState.portal;
 
@@ -339,6 +357,8 @@ export default function App() {
             matchesPlayed: guestRef.current.matchesPlayed,
             roundsQualified: 0,
             bestRaceMs: guestRef.current.bestRaceMs,
+            coins: guestRef.current.coins,
+            unlockedItems: guestRef.current.unlockedItems,
           };
           setProfile(fallbackProfile);
           const activeName = roomNicknameLockRef.current || fallbackName;
@@ -384,6 +404,8 @@ export default function App() {
         setRoundSummary(null);
         matchBestRaceMsRef.current = null;
         matchRoundsQualifiedRef.current = 0;
+        sessionQuizCoinsRef.current = 0;
+        setLastMatchEarnedCoins(0);
         engineRef.current?.startRoomTournament(nextRoom, myClientIdRef.current || '');
       },
       onRoundAdvance: (nextRoom) => {
@@ -478,6 +500,23 @@ export default function App() {
             roomClientRef.current?.sendSyncSignal(signal);
           }
         },
+        onQuizCoinsEarned: (coinsDelta) => {
+          if (coinsDelta <= 0) return;
+          sessionQuizCoinsRef.current += coinsDelta;
+          setLastMatchEarnedCoins(sessionQuizCoinsRef.current);
+          if (profileRef.current) {
+            unsyncedCoinsRef.current += coinsDelta;
+            setUnsyncedCoins(unsyncedCoinsRef.current);
+          } else {
+            const prev = guestRef.current;
+            const nextGuest: GuestStore = {
+              ...prev,
+              coins: prev.coins + coinsDelta,
+            };
+            saveGuestStore(nextGuest);
+            setGuestStore(nextGuest);
+          }
+        },
         onRoundComplete: (summary) => {
           if (summary.playerQualified) {
             matchRoundsQualifiedRef.current += 1;
@@ -508,24 +547,43 @@ export default function App() {
               ? TEAMS[playerPart.teamId].name
               : '개인전';
 
+          const isLocalPlayerInMatch = Boolean(playerPart);
+          const finishBonusCoins = isLocalPlayerInMatch
+            ? calculateMatchFinishCoins({
+                mode: summary.mode,
+                placement: summary.playerRank || 1,
+                wonCrown: summary.playerWonCrown,
+              })
+            : 0;
+          const totalMatchCoins = sessionQuizCoinsRef.current + finishBonusCoins;
+          setLastMatchEarnedCoins(totalMatchCoins);
+
           const activeProfile = profileRef.current;
           if (activeProfile) {
+            const coinsToPersist = unsyncedCoinsRef.current + finishBonusCoins;
             setSyncingResult(true);
             try {
               const updated = await recordMatchOutcome({
                 profile: activeProfile,
                 mode: summary.mode,
                 roundCount: summary.totalRounds,
-                placement: summary.playerRank,
+                placement: summary.playerRank || 1,
                 earnedScore: summary.playerCumulativeScore,
+                earnedCoins: coinsToPersist,
                 wonCrown: summary.playerWonCrown,
                 roundsQualifiedDelta: qualifiedDelta,
                 bestRaceMsInMatch: bestMs,
                 teamName,
               });
+              unsyncedCoinsRef.current = 0;
+              setUnsyncedCoins(0);
               setProfile(updated);
             } catch (err) {
               console.error('Failed to sync match result:', err);
+              if (finishBonusCoins > 0) {
+                unsyncedCoinsRef.current += finishBonusCoins;
+                setUnsyncedCoins(unsyncedCoinsRef.current);
+              }
             } finally {
               setSyncingResult(false);
             }
@@ -546,6 +604,7 @@ export default function App() {
                     ? bestMs
                     : Math.min(prev.bestRaceMs, bestMs)
                   : prev.bestRaceMs,
+              coins: prev.coins + finishBonusCoins,
             };
             saveGuestStore(nextGuest);
             setGuestStore(nextGuest);
@@ -601,8 +660,23 @@ export default function App() {
     setRouteState({ portal: nextPortal, initialCode: '' });
   }, []);
 
+  const flushPendingQuizCoins = useCallback(async () => {
+    const activeProfile = profileRef.current;
+    const pending = unsyncedCoinsRef.current;
+    if (!activeProfile || pending <= 0) return;
+    try {
+      const nextCoins = await flushUserCoins(activeProfile.uid, activeProfile.coins || 0, pending);
+      unsyncedCoinsRef.current = 0;
+      setUnsyncedCoins(0);
+      setProfile((prev) => (prev ? { ...prev, coins: nextCoins } : prev));
+    } catch (err) {
+      console.error('Failed to flush pending quiz coins:', err);
+    }
+  }, []);
+
   const handleBackToLobby = useCallback(() => {
     soundEngine.playClick();
+    void flushPendingQuizCoins();
     setRoundSummary(null);
     if (roomRef.current) {
       if (myClientIdRef.current && roomRef.current.hostClientId === myClientIdRef.current) {
@@ -616,7 +690,7 @@ export default function App() {
       }
     }
     engineRef.current?.enterLobby();
-  }, []);
+  }, [flushPendingQuizCoins]);
 
   const handleStartSoloMatch = useCallback(
     (nickname: string, config: MatchConfig) => {
@@ -633,6 +707,8 @@ export default function App() {
       setRoundSummary(null);
       matchBestRaceMsRef.current = null;
       matchRoundsQualifiedRef.current = 0;
+      sessionQuizCoinsRef.current = 0;
+      setLastMatchEarnedCoins(0);
       engineRef.current?.startTournament(config);
     },
     [currentAppearance]
@@ -671,6 +747,8 @@ export default function App() {
       setRoundSummary(null);
       matchBestRaceMsRef.current = null;
       matchRoundsQualifiedRef.current = 0;
+      sessionQuizCoinsRef.current = 0;
+      setLastMatchEarnedCoins(0);
       engineRef.current?.startTournament(soloConfigRef.current);
     }
   }, []);
@@ -761,27 +839,61 @@ export default function App() {
   }, []);
 
   const handleWardrobeSave = useCallback(
-    async (app: CharacterAppearance, name: string) => {
+    async (app: CharacterAppearance, name: string, purchaseItems?: ShopItemDef[]) => {
       const cleanName = sanitizeDisplayName(name);
       const cleanApp = sanitizeAppearance(app);
+      const purchaseList = purchaseItems || [];
+      const totalCost = purchaseList.reduce((sum, item) => sum + item.price, 0);
+
       setSavingProfile(true);
       try {
         if (profile) {
-          await saveUserCustomization(profile.uid, cleanName, cleanApp);
+          let baseCoins = profile.coins || 0;
+          if (unsyncedCoinsRef.current > 0) {
+            try {
+              baseCoins = await flushUserCoins(profile.uid, baseCoins, unsyncedCoinsRef.current);
+              unsyncedCoinsRef.current = 0;
+              setUnsyncedCoins(0);
+            } catch (err) {
+              console.error('Failed to flush coins before purchase:', err);
+            }
+          }
+          if (totalCost > baseCoins) return;
+          const nextCoins = baseCoins - totalCost;
+          const nextUnlocked = sanitizeUnlockedItems([
+            ...(profile.unlockedItems || []),
+            ...purchaseList.map((i) => i.itemKey),
+          ]);
+          const walletPatch =
+            purchaseList.length > 0
+              ? { coins: nextCoins, unlockedItems: nextUnlocked }
+              : undefined;
+          await saveUserCustomization(profile.uid, cleanName, cleanApp, walletPatch);
           setProfile((prev) =>
             prev
               ? {
                   ...prev,
                   displayName: cleanName,
                   ...cleanApp,
+                  coins: purchaseList.length > 0 ? nextCoins : baseCoins,
+                  unlockedItems: purchaseList.length > 0 ? nextUnlocked : prev.unlockedItems,
                 }
               : prev
           );
         } else {
+          const prev = guestRef.current;
+          if (totalCost > prev.coins) return;
+          const nextCoins = prev.coins - totalCost;
+          const nextUnlocked = sanitizeUnlockedItems([
+            ...prev.unlockedItems,
+            ...purchaseList.map((i) => i.itemKey),
+          ]);
           const nextGuest: GuestStore = {
-            ...guestRef.current,
+            ...prev,
             displayName: cleanName,
             appearance: cleanApp,
+            coins: nextCoins,
+            unlockedItems: nextUnlocked,
           };
           saveGuestStore(nextGuest);
           setGuestStore(nextGuest);
@@ -948,8 +1060,21 @@ export default function App() {
             />
           </nav>
 
-          {/* Zone 3: Single Primary Account Action */}
+          {/* Zone 3: Jelly Coin Wallet + Primary Account Action */}
           <div className="pointer-events-auto flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                setActiveModal('wardrobe');
+              }}
+              title="젤리 코인으로 옷장 상점에서 코스튬 해금하기"
+              className="hud-panel flex items-center gap-1.5 rounded-xl border border-amber-400/35 px-3 py-2 text-xs font-extrabold text-amber-300 transition-colors hover:border-amber-300 hover:bg-amber-500/15 whitespace-nowrap shrink-0"
+            >
+              <Coins className="h-3.5 w-3.5 text-amber-400" />
+              <span className="font-mono-num">{currentCoins.toLocaleString()} C</span>
+            </button>
+
             {!authReady ? (
               <div className="hud-panel rounded-xl px-4 py-2 text-xs text-slate-300">연결 중...</div>
             ) : user ? (
@@ -1196,6 +1321,8 @@ export default function App() {
           isRoomMode={Boolean(room)}
           isRoomHost={isRoomHost}
           isSpectator={Boolean(hud?.isSpectator)}
+          earnedCoins={lastMatchEarnedCoins}
+          totalCoins={currentCoins}
           onNextRound={handleNextRound}
           onShowPodium={handleShowPodium}
           onRematch={handleRematch}
@@ -1210,6 +1337,8 @@ export default function App() {
           <WardrobeModal
             appearance={myRoomMember ? myRoomMember.appearance : currentAppearance}
             displayName={myRoomMember ? myRoomMember.nickname : currentDisplayName}
+            coins={currentCoins}
+            unlockedItems={currentUnlockedItems}
             isSignedIn={Boolean(user)}
             saving={savingProfile}
             onChangeLive={handleWardrobeLive}

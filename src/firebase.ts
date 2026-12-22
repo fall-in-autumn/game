@@ -33,6 +33,7 @@ import {
   UserProfileDoc,
   VisorStyle,
 } from './game/types';
+import { sanitizeUnlockedItems } from './game/shopCatalog';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -105,9 +106,40 @@ testConnection();
 
 // Blueprint-synchronized validation helpers
 const HEX_REGEX = /^#[0-9a-fA-F]{6}$/;
-const VALID_PATTERNS: PatternType[] = ['solid', 'twotone', 'stripe', 'star'];
-const VALID_VISORS: VisorStyle[] = ['classic', 'happy', 'cool', 'wink'];
-const VALID_HATS: HatType[] = ['none', 'crown', 'cap', 'antenna', 'halo', 'horns'];
+const VALID_PATTERNS: PatternType[] = [
+  'solid',
+  'twotone',
+  'stripe',
+  'star',
+  'checker',
+  'heart',
+  'lightning',
+  'galaxy',
+];
+const VALID_VISORS: VisorStyle[] = [
+  'classic',
+  'happy',
+  'cool',
+  'wink',
+  'star_eyes',
+  'heart_eyes',
+  'cyber',
+  'laser',
+];
+const VALID_HATS: HatType[] = [
+  'none',
+  'crown',
+  'cap',
+  'antenna',
+  'halo',
+  'horns',
+  'cat_ears',
+  'propeller',
+  'party_hat',
+  'wizard',
+  'astronaut',
+  'diamond_crown',
+];
 
 export function sanitizeDisplayName(raw: string): string {
   const trimmed = raw.trim().replace(/\s+/g, ' ').slice(0, 32);
@@ -225,6 +257,8 @@ export async function loadOrCreateUserProfile(
         matchesPlayed: Number(data.matchesPlayed) || 0,
         roundsQualified: Number(data.roundsQualified) || 0,
         bestRaceMs: Number(data.bestRaceMs) || 0,
+        coins: Math.max(0, Math.trunc(Number(data.coins) || 0)),
+        unlockedItems: sanitizeUnlockedItems(data.unlockedItems),
       };
     }
 
@@ -244,6 +278,8 @@ export async function loadOrCreateUserProfile(
       matchesPlayed: 0,
       roundsQualified: 0,
       bestRaceMs: 0,
+      coins: 0,
+      unlockedItems: [],
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -274,6 +310,8 @@ export async function loadOrCreateUserProfile(
       matchesPlayed: 0,
       roundsQualified: 0,
       bestRaceMs: 0,
+      coins: 0,
+      unlockedItems: [],
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
@@ -283,24 +321,41 @@ export async function loadOrCreateUserProfile(
 export async function saveUserCustomization(
   uid: string,
   displayName: string,
-  appearance: CharacterAppearance
-): Promise<{ displayName: string; appearance: CharacterAppearance }> {
+  appearance: CharacterAppearance,
+  wallet?: { coins: number; unlockedItems: string[] }
+): Promise<{
+  displayName: string;
+  appearance: CharacterAppearance;
+  coins?: number;
+  unlockedItems?: string[];
+}> {
   const cleanName = sanitizeDisplayName(displayName);
   const cleanApp = sanitizeAppearance(appearance);
   const userRef = doc(db, 'users', uid);
   const lbRef = doc(db, 'leaderboard', uid);
 
+  const userPatch: Record<string, unknown> = {
+    displayName: cleanName,
+    bodyColor: cleanApp.bodyColor,
+    pattern: cleanApp.pattern,
+    patternColor: cleanApp.patternColor,
+    visorStyle: cleanApp.visorStyle,
+    hatType: cleanApp.hatType,
+    updatedAt: serverTimestamp(),
+  };
+
+  let safeCoins: number | undefined;
+  let safeUnlocked: string[] | undefined;
+  if (wallet) {
+    safeCoins = Math.max(0, Math.min(10000000, Math.trunc(wallet.coins)));
+    safeUnlocked = sanitizeUnlockedItems(wallet.unlockedItems);
+    userPatch.coins = safeCoins;
+    userPatch.unlockedItems = safeUnlocked;
+  }
+
   try {
     const batch = writeBatch(db);
-    batch.update(userRef, {
-      displayName: cleanName,
-      bodyColor: cleanApp.bodyColor,
-      pattern: cleanApp.pattern,
-      patternColor: cleanApp.patternColor,
-      visorStyle: cleanApp.visorStyle,
-      hatType: cleanApp.hatType,
-      updatedAt: serverTimestamp(),
-    });
+    batch.update(userRef, userPatch);
     batch.update(lbRef, {
       displayName: cleanName,
       bodyColor: cleanApp.bodyColor,
@@ -308,7 +363,34 @@ export async function saveUserCustomization(
       updatedAt: serverTimestamp(),
     });
     await batch.commit();
-    return { displayName: cleanName, appearance: cleanApp };
+    return {
+      displayName: cleanName,
+      appearance: cleanApp,
+      coins: safeCoins,
+      unlockedItems: safeUnlocked,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function flushUserCoins(
+  uid: string,
+  currentCoins: number,
+  earnedDelta: number
+): Promise<number> {
+  const safeDelta = Math.max(0, Math.min(1500, Math.trunc(earnedDelta)));
+  const nextCoins = Math.max(0, Math.min(10000000, Math.trunc(currentCoins) + safeDelta));
+  if (safeDelta <= 0) return nextCoins;
+  const userRef = doc(db, 'users', uid);
+  try {
+    const batch = writeBatch(db);
+    batch.update(userRef, {
+      coins: nextCoins,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return nextCoins;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
   }
@@ -320,6 +402,7 @@ export interface MatchOutcomeInput {
   roundCount: number;
   placement: number;
   earnedScore: number;
+  earnedCoins?: number;
   wonCrown: boolean;
   roundsQualifiedDelta: number;
   bestRaceMsInMatch: number | null;
@@ -333,6 +416,7 @@ export async function recordMatchOutcome(input: MatchOutcomeInput): Promise<User
     roundCount,
     placement,
     earnedScore,
+    earnedCoins = 0,
     wonCrown,
     roundsQualifiedDelta,
     bestRaceMsInMatch,
@@ -341,11 +425,13 @@ export async function recordMatchOutcome(input: MatchOutcomeInput): Promise<User
 
   const uid = profile.uid;
   const safeEarned = Math.max(0, Math.min(100000, Math.round(earnedScore)));
+  const safeCoinsDelta = Math.max(0, Math.min(2000, Math.round(earnedCoins)));
   const safePlacement = Math.max(1, Math.min(20, Math.round(placement)));
   const safeTeamName = teamName.trim().slice(0, 32);
 
   const nextCrowns = profile.crowns + (wonCrown ? 1 : 0);
   const nextTotalScore = profile.totalScore + safeEarned;
+  const nextCoins = Math.min(10000000, (profile.coins || 0) + safeCoinsDelta);
   const nextSoloWins =
     profile.soloWins + (wonCrown && mode !== 'team_cumulative' ? 1 : 0);
   const nextTeamWins = profile.teamWins + (wonCrown && mode === 'team_cumulative' ? 1 : 0);
@@ -373,6 +459,7 @@ export async function recordMatchOutcome(input: MatchOutcomeInput): Promise<User
       matchesPlayed: nextMatchesPlayed,
       roundsQualified: nextRoundsQualified,
       bestRaceMs: nextBestRaceMs,
+      coins: nextCoins,
       updatedAt: serverTimestamp(),
     });
     batch.update(lbRef, {
@@ -404,6 +491,7 @@ export async function recordMatchOutcome(input: MatchOutcomeInput): Promise<User
       matchesPlayed: nextMatchesPlayed,
       roundsQualified: nextRoundsQualified,
       bestRaceMs: nextBestRaceMs,
+      coins: nextCoins,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}/matches/${matchId}`);

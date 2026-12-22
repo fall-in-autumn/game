@@ -118,6 +118,115 @@ export function createBodyPatternTexture(
     for (const [cx, cy] of spots) {
       drawStar(cx, cy, 18, 8);
     }
+  } else if (pattern === 'checker') {
+    const cell = 32;
+    ctx.fillStyle = patternColor;
+    for (let y = 0; y < h; y += cell) {
+      for (let x = 0; x < w; x += cell) {
+        if ((Math.floor(x / cell) + Math.floor(y / cell)) % 2 === 0) {
+          ctx.fillRect(x, y, cell, cell);
+        }
+      }
+    }
+  } else if (pattern === 'heart') {
+    ctx.fillStyle = patternColor;
+    const drawHeart = (cx: number, cy: number, size: number) => {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy + size * 0.45);
+      ctx.bezierCurveTo(
+        cx - size * 0.9,
+        cy - size * 0.15,
+        cx - size * 0.55,
+        cy - size * 0.85,
+        cx,
+        cy - size * 0.3
+      );
+      ctx.bezierCurveTo(
+        cx + size * 0.55,
+        cy - size * 0.85,
+        cx + size * 0.9,
+        cy - size * 0.15,
+        cx,
+        cy + size * 0.45
+      );
+      ctx.closePath();
+      ctx.fill();
+    };
+    const spots = [
+      [44, 78],
+      [128, 128],
+      [212, 78],
+      [68, 194],
+      [188, 194],
+    ];
+    for (const [cx, cy] of spots) {
+      drawHeart(cx, cy, 24);
+    }
+  } else if (pattern === 'lightning') {
+    ctx.fillStyle = patternColor;
+    const drawBolt = (cx: number, cy: number, s: number) => {
+      ctx.beginPath();
+      ctx.moveTo(cx + s * 0.12, cy - s * 0.65);
+      ctx.lineTo(cx - s * 0.32, cy + s * 0.05);
+      ctx.lineTo(cx + s * 0.02, cy + s * 0.05);
+      ctx.lineTo(cx - s * 0.16, cy + s * 0.68);
+      ctx.lineTo(cx + s * 0.34, cy - s * 0.08);
+      ctx.lineTo(cx + s * 0.0, cy - s * 0.08);
+      ctx.closePath();
+      ctx.fill();
+    };
+    const spots = [
+      [42, 82],
+      [128, 134],
+      [214, 82],
+      [74, 198],
+      [182, 198],
+    ];
+    for (const [cx, cy] of spots) {
+      drawBolt(cx, cy, 32);
+    }
+  } else if (pattern === 'galaxy') {
+    const grad = ctx.createLinearGradient(0, 0, w, h);
+    grad.addColorStop(0, '#0f172a');
+    grad.addColorStop(0.35, bodyColor);
+    grad.addColorStop(0.7, '#4c1d95');
+    grad.addColorStop(1, '#0f172a');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Nebula glow bands
+    const neb = ctx.createRadialGradient(w * 0.45, h * 0.52, 8, w * 0.45, h * 0.52, 110);
+    neb.addColorStop(0, patternColor);
+    neb.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalAlpha = 0.55;
+    ctx.fillStyle = neb;
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalAlpha = 1;
+
+    // Twinkling stars
+    const starPts = [
+      [26, 44, 3.2],
+      [82, 32, 2.2],
+      [148, 56, 4.0],
+      [210, 40, 2.6],
+      [54, 114, 3.8],
+      [118, 96, 2.4],
+      [186, 122, 3.5],
+      [234, 102, 2.0],
+      [34, 178, 2.8],
+      [96, 168, 4.2],
+      [164, 186, 2.5],
+      [218, 174, 3.4],
+      [70, 228, 2.6],
+      [144, 232, 3.0],
+      [204, 224, 2.2],
+    ];
+    for (const [sx, sy, sr] of starPts) {
+      ctx.fillStyle = sr > 3.5 ? patternColor : '#ffffff';
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   const tex = new THREE.CanvasTexture(canvas);
@@ -189,6 +298,7 @@ export interface CharacterRig {
   leftFoot: THREE.Mesh;
   rightFoot: THREE.Mesh;
   hatAnchor: THREE.Group;
+  hatSpinner?: THREE.Object3D;
   shadowDisc: THREE.Mesh;
   playerBeacon?: THREE.Mesh;
   nameplate?: THREE.Sprite;
@@ -396,6 +506,77 @@ export function buildCharacterRig(
     const shades = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.15, 0.12), shadesMat);
     shades.position.set(0, 1.27, 0.49);
     bodyTilt.add(shades);
+  } else if (appearance.visorStyle === 'cyber') {
+    const frameMat = new THREE.MeshStandardMaterial({
+      color: 0x0f172a,
+      roughness: 0.18,
+      metalness: 0.85,
+    });
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.18, 0.14), frameMat);
+    frame.position.set(0, 1.27, 0.48);
+    const glowMat = new THREE.MeshStandardMaterial({
+      color: 0x22d3ee,
+      emissive: 0x06b6d4,
+      emissiveIntensity: 0.95,
+      roughness: 0.1,
+      metalness: 0.25,
+    });
+    const glowStrip = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.08, 0.04), glowMat);
+    glowStrip.position.set(0, 1.27, 0.545);
+    bodyTilt.add(frame, glowStrip);
+  } else if (appearance.visorStyle === 'laser') {
+    const backingMat = new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.2,
+      metalness: 0.7,
+    });
+    const backing = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.14, 0.09), backingMat);
+    backing.position.set(0, 1.27, 0.485);
+    const laserMat = new THREE.MeshStandardMaterial({
+      color: 0xf43f5e,
+      emissive: 0xe11d48,
+      emissiveIntensity: 1.15,
+      roughness: 0.1,
+    });
+    const leftLaser = new THREE.Mesh(new THREE.SphereGeometry(0.056, 10, 8), laserMat);
+    leftLaser.position.set(-0.115, 1.27, 0.525);
+    const rightLaser = new THREE.Mesh(new THREE.SphereGeometry(0.056, 10, 8), laserMat);
+    rightLaser.position.set(0.115, 1.27, 0.525);
+    bodyTilt.add(backing, leftLaser, rightLaser);
+  } else if (appearance.visorStyle === 'star_eyes') {
+    const starEyeMat = new THREE.MeshStandardMaterial({
+      color: 0xfef08a,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 0.85,
+      roughness: 0.15,
+      metalness: 0.55,
+    });
+    for (const sx of [-0.115, 0.115]) {
+      const starGem = new THREE.Mesh(new THREE.OctahedronGeometry(0.068, 0), starEyeMat);
+      starGem.scale.set(1.1, 1.1, 0.55);
+      starGem.position.set(sx, 1.27, 0.51);
+      bodyTilt.add(starGem);
+    }
+  } else if (appearance.visorStyle === 'heart_eyes') {
+    const heartMat = new THREE.MeshStandardMaterial({
+      color: 0xf472b6,
+      emissive: 0xec4899,
+      emissiveIntensity: 0.55,
+      roughness: 0.2,
+    });
+    for (const sx of [-0.115, 0.115]) {
+      const hg = new THREE.Group();
+      hg.position.set(sx, 1.27, 0.51);
+      const lobeL = new THREE.Mesh(new THREE.SphereGeometry(0.036, 8, 8), heartMat);
+      lobeL.position.set(-0.024, 0.018, 0);
+      const lobeR = new THREE.Mesh(new THREE.SphereGeometry(0.036, 8, 8), heartMat);
+      lobeR.position.set(0.024, 0.018, 0);
+      const tip = new THREE.Mesh(new THREE.ConeGeometry(0.048, 0.075, 8), heartMat);
+      tip.rotation.x = Math.PI;
+      tip.position.set(0, -0.022, 0);
+      hg.add(lobeL, lobeR, tip);
+      bodyTilt.add(hg);
+    }
   } else {
     const leftEye = new THREE.Mesh(new THREE.CapsuleGeometry(0.042, 0.09, 4, 8), eyeMat);
     leftEye.position.set(-0.11, 1.27, 0.495);
@@ -466,6 +647,7 @@ export function buildCharacterRig(
   const hatAnchor = new THREE.Group();
   hatAnchor.position.set(0, 1.66, 0);
   bodyTilt.add(hatAnchor);
+  let hatSpinner: THREE.Object3D | undefined;
 
   if (appearance.hatType === 'crown') {
     const goldMat = new THREE.MeshStandardMaterial({
@@ -535,6 +717,164 @@ export function buildCharacterRig(
     rightHorn.position.set(0.22, 0.1, 0);
     rightHorn.rotation.z = -0.42;
     hatAnchor.add(leftHorn, rightHorn);
+  } else if (appearance.hatType === 'cat_ears') {
+    const outerMat = new THREE.MeshStandardMaterial({
+      color: primaryColor,
+      roughness: 0.42,
+      metalness: 0.06,
+    });
+    const innerMat = new THREE.MeshStandardMaterial({
+      color: 0xf9a8d4,
+      roughness: 0.5,
+    });
+    for (const side of [-1, 1]) {
+      const earGroup = new THREE.Group();
+      earGroup.position.set(side * 0.21, 0.08, 0.02);
+      earGroup.rotation.z = -side * 0.28;
+      const outer = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.28, 4), outerMat);
+      outer.rotation.y = Math.PI / 4;
+      const inner = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.19, 4), innerMat);
+      inner.rotation.y = Math.PI / 4;
+      inner.position.set(0, -0.01, 0.055);
+      earGroup.add(outer, inner);
+      hatAnchor.add(earGroup);
+    }
+  } else if (appearance.hatType === 'propeller') {
+    const domeMat = new THREE.MeshStandardMaterial({
+      color: 0x0ea5e9,
+      roughness: 0.45,
+      metalness: 0.08,
+    });
+    const dome = new THREE.Mesh(
+      new THREE.SphereGeometry(0.34, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.55),
+      domeMat
+    );
+    dome.position.y = -0.07;
+    const bandMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.4 });
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.33, 0.035, 8, 20), bandMat);
+    band.rotation.x = Math.PI / 2;
+    band.position.y = -0.02;
+    const pinMat = new THREE.MeshStandardMaterial({ color: 0xf43f5e, roughness: 0.25, metalness: 0.5 });
+    const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.14, 10), pinMat);
+    pin.position.y = 0.28;
+
+    const spinner = new THREE.Group();
+    spinner.position.y = 0.34;
+    const blade1Mat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.3 });
+    const blade2Mat = new THREE.MeshStandardMaterial({ color: 0x22d3ee, roughness: 0.3 });
+    const blade1 = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.028, 0.09), blade1Mat);
+    const blade2 = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.028, 0.52), blade2Mat);
+    const hub = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 8), pinMat);
+    spinner.add(blade1, blade2, hub);
+    hatSpinner = spinner;
+    hatAnchor.add(dome, band, pin, spinner);
+  } else if (appearance.hatType === 'party_hat') {
+    const coneMat = new THREE.MeshStandardMaterial({
+      color: 0xec4899,
+      roughness: 0.4,
+      metalness: 0.12,
+    });
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(0.25, 0.52, 16), coneMat);
+    cone.position.y = 0.22;
+    const trimMat = new THREE.MeshStandardMaterial({
+      color: 0xfde047,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 0.25,
+      roughness: 0.3,
+    });
+    const trim = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.042, 8, 20), trimMat);
+    trim.rotation.x = Math.PI / 2;
+    trim.position.y = -0.01;
+    const stripeRing = new THREE.Mesh(new THREE.TorusGeometry(0.15, 0.026, 8, 16), trimMat);
+    stripeRing.rotation.x = Math.PI / 2;
+    stripeRing.position.y = 0.2;
+    const pom = new THREE.Mesh(new THREE.SphereGeometry(0.095, 12, 10), trimMat);
+    pom.position.y = 0.5;
+    hatAnchor.add(cone, trim, stripeRing, pom);
+  } else if (appearance.hatType === 'wizard') {
+    const wizMat = new THREE.MeshStandardMaterial({
+      color: 0x4c1d95,
+      roughness: 0.45,
+      metalness: 0.15,
+    });
+    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.48, 0.5, 0.05, 20), wizMat);
+    brim.position.y = 0.02;
+    const spire = new THREE.Mesh(new THREE.ConeGeometry(0.27, 0.62, 16), wizMat);
+    spire.position.set(0, 0.32, -0.04);
+    spire.rotation.x = -0.18;
+    const bandMat = new THREE.MeshStandardMaterial({
+      color: 0xfbbf24,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.4,
+      roughness: 0.25,
+      metalness: 0.65,
+    });
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.28, 0.08, 16), bandMat);
+    band.position.y = 0.08;
+    const starTip = new THREE.Mesh(new THREE.OctahedronGeometry(0.075, 0), bandMat);
+    starTip.position.set(0, 0.64, -0.1);
+    hatSpinner = starTip;
+    hatAnchor.add(brim, spire, band, starTip);
+  } else if (appearance.hatType === 'astronaut') {
+    const shellMat = new THREE.MeshStandardMaterial({
+      color: 0xe2e8f0,
+      transparent: true,
+      opacity: 0.36,
+      roughness: 0.08,
+      metalness: 0.25,
+      depthWrite: false,
+    });
+    const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.56, 20, 16), shellMat);
+    helmet.position.set(0, -0.34, 0.02);
+    const collarMat = new THREE.MeshStandardMaterial({
+      color: 0xf8fafc,
+      roughness: 0.28,
+      metalness: 0.45,
+    });
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.47, 0.06, 10, 24), collarMat);
+    collar.rotation.x = Math.PI / 2;
+    collar.position.set(0, -0.72, 0.02);
+    const visorGoldMat = new THREE.MeshStandardMaterial({
+      color: 0xfbbf24,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.22,
+      roughness: 0.1,
+      metalness: 0.92,
+    });
+    const sunShield = new THREE.Mesh(
+      new THREE.SphereGeometry(0.57, 16, 12, -Math.PI * 0.28, Math.PI * 0.56, Math.PI * 0.28, Math.PI * 0.28),
+      visorGoldMat
+    );
+    sunShield.rotation.y = Math.PI / 2;
+    sunShield.position.set(0, -0.33, 0.04);
+    hatAnchor.add(helmet, collar, sunShield);
+  } else if (appearance.hatType === 'diamond_crown') {
+    const platMat = new THREE.MeshStandardMaterial({
+      color: 0xe0f2fe,
+      roughness: 0.12,
+      metalness: 0.92,
+    });
+    const baseRing = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.24, 0.18, 16), platMat);
+    baseRing.position.y = 0.09;
+    hatAnchor.add(baseRing);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      const spike = new THREE.Mesh(new THREE.ConeGeometry(0.065, 0.24, 6), platMat);
+      spike.position.set(Math.cos(a) * 0.23, 0.26, Math.sin(a) * 0.23);
+      hatAnchor.add(spike);
+    }
+    const diamondMat = new THREE.MeshStandardMaterial({
+      color: 0x67e8f9,
+      emissive: 0x06b6d4,
+      emissiveIntensity: 0.9,
+      roughness: 0.06,
+      metalness: 0.35,
+    });
+    const floatingDiamond = new THREE.Mesh(new THREE.OctahedronGeometry(0.14, 0), diamondMat);
+    floatingDiamond.scale.set(0.85, 1.35, 0.85);
+    floatingDiamond.position.y = 0.44;
+    hatSpinner = floatingDiamond;
+    hatAnchor.add(floatingDiamond);
   }
 
   // 8. Soft Radial Contact Shadow Disc (grounded at y = 0.025)
@@ -585,6 +925,7 @@ export function buildCharacterRig(
     leftFoot,
     rightFoot,
     hatAnchor,
+    hatSpinner,
     shadowDisc,
     playerBeacon,
     nameplate,
@@ -604,6 +945,9 @@ export function animateCharacterRig(
   if (rig.playerBeacon) {
     rig.playerBeacon.rotation.y = elapsed * 2.4;
     rig.playerBeacon.position.y = 2.45 + Math.sin(elapsed * 4.5) * 0.1;
+  }
+  if (rig.hatSpinner) {
+    rig.hatSpinner.rotation.y += dt * 7.5;
   }
 
   // Hide contact shadow when high in the air

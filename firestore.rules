@@ -43,15 +43,30 @@ service cloud.firestore {
     }
 
     function isValidPattern(val) {
-      return val is string && val in ['solid', 'twotone', 'stripe', 'star'];
+      return val is string && val in [
+        'solid', 'twotone', 'stripe', 'star',
+        'checker', 'heart', 'lightning', 'galaxy'
+      ];
     }
 
     function isValidVisor(val) {
-      return val is string && val in ['classic', 'happy', 'cool', 'wink'];
+      return val is string && val in [
+        'classic', 'happy', 'cool', 'wink',
+        'star_eyes', 'heart_eyes', 'cyber', 'laser'
+      ];
     }
 
     function isValidHat(val) {
-      return val is string && val in ['none', 'crown', 'cap', 'antenna', 'halo', 'horns'];
+      return val is string && val in [
+        'none', 'crown', 'cap', 'antenna', 'halo', 'horns',
+        'cat_ears', 'propeller', 'party_hat', 'wizard', 'astronaut', 'diamond_crown'
+      ];
+    }
+
+    function isValidUnlockedItems(arr) {
+      return arr is list
+        && arr.size() <= 64
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 4 && arr[0].size() <= 40));
     }
 
     function isNonNegInt(val, maxVal) {
@@ -105,6 +120,7 @@ service cloud.firestore {
           'uid', 'displayName', 'bodyColor', 'pattern', 'patternColor',
           'visorStyle', 'hatType', 'crowns', 'totalScore', 'soloWins',
           'teamWins', 'matchesPlayed', 'roundsQualified', 'bestRaceMs',
+          'coins', 'unlockedItems',
           'createdAt', 'updatedAt'
         ])
         && data.uid == userId
@@ -123,6 +139,8 @@ service cloud.firestore {
         && isNonNegInt(data.matchesPlayed, 1000000)
         && isNonNegInt(data.roundsQualified, 10000000)
         && isNonNegInt(data.bestRaceMs, 600000)
+        && (!('coins' in data) || isNonNegInt(data.coins, 10000000))
+        && (!('unlockedItems' in data) || isValidUnlockedItems(data.unlockedItems))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -303,6 +321,8 @@ service cloud.firestore {
         && incoming().teamWins == 0
         && incoming().matchesPlayed == 0
         && incoming().roundsQualified == 0
+        && (!('coins' in incoming()) || incoming().coins == 0)
+        && (!('unlockedItems' in incoming()) || incoming().unlockedItems.size() == 0)
         && existsAfter(/databases/$(database)/documents/leaderboard/$(userId));
 
       allow update: if isVerifiedOwner(userId)
@@ -312,14 +332,23 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'displayName', 'bodyColor', 'pattern', 'patternColor', 'visorStyle', 'hatType', 'updatedAt'
-          ])
+          // Action 1: Save Wardrobe Customization & Shop Item Unlock (coins can only stay equal or decrease)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'bodyColor', 'pattern', 'patternColor', 'visorStyle', 'hatType',
+              'coins', 'unlockedItems', 'updatedAt'
+            ])
+            && (
+              !('coins' in incoming())
+              || ('coins' in existing() ? incoming().coins <= existing().coins : incoming().coins == 0)
+            )
+          )
           ||
+          // Action 2: Record Match Completion Outcome & Match/Quiz Coin Rewards
           (
             incoming().diff(existing()).affectedKeys().hasOnly([
               'crowns', 'totalScore', 'soloWins', 'teamWins', 'matchesPlayed',
-              'roundsQualified', 'bestRaceMs', 'updatedAt'
+              'roundsQualified', 'bestRaceMs', 'coins', 'updatedAt'
             ])
             && incoming().matchesPlayed == existing().matchesPlayed + 1
             && incoming().crowns >= existing().crowns
@@ -330,6 +359,25 @@ service cloud.firestore {
             && incoming().teamWins <= existing().teamWins + 1
             && incoming().totalScore >= existing().totalScore
             && incoming().totalScore <= existing().totalScore + 100000
+            && (
+              !('coins' in incoming())
+              || (
+                'coins' in existing()
+                  ? (incoming().coins >= existing().coins && incoming().coins <= existing().coins + 2000)
+                  : (incoming().coins >= 0 && incoming().coins <= 2000)
+              )
+            )
+          )
+          ||
+          // Action 3: Flush Quiz Coins Earned During Session
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'updatedAt'])
+            && 'coins' in incoming()
+            && (
+              'coins' in existing()
+                ? (incoming().coins >= existing().coins && incoming().coins <= existing().coins + 1500)
+                : (incoming().coins >= 0 && incoming().coins <= 1500)
+            )
           )
         );
 

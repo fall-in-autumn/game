@@ -28,6 +28,7 @@ import {
   QuizQuestion,
   sanitizeQuizQuestions,
 } from './quizData';
+import { calculateQuizAnswerCoins } from './shopCatalog';
 import {
   ActiveBuffHud,
   BOT_NAMES,
@@ -119,6 +120,7 @@ export interface EngineCallbacks {
   onPhaseChange: (phase: GamePhase) => void;
   onLocalMotion?: (motion: Omit<RemoteRunnerMotion, 'clientId'>) => void;
   onSyncSignal?: (signal: RoomSyncSignal) => void;
+  onQuizCoinsEarned?: (coins: number, streak: number) => void;
   onWebglContextLost?: () => void;
 }
 
@@ -261,6 +263,8 @@ export class TumbleGameEngine {
   private quizSectionTimeLeft = 45;
   private quizSectionPassCount = 0;
   private quizWrongAttempts = 0;
+  private quizOneShotStreak = 0;
+  private quizSessionCoins = 0;
   private quizPromptActive = false;
   private quizAllReadyTimer = 0;
 
@@ -1591,6 +1595,8 @@ export class TumbleGameEngine {
     }
     this.quizSectionPassCount = 0;
     this.quizWrongAttempts = 0;
+    this.quizOneShotStreak = 0;
+    this.quizSessionCoins = 0;
     this.quizPromptActive = false;
     if (this.activeStage.quizGates.length > 0) {
       this.activeStage.quizGates.forEach((g) => {
@@ -1962,6 +1968,7 @@ export class TumbleGameEngine {
     const isCorrect = checkQuizAnswer(question, payload);
     if (!isCorrect) {
       this.quizWrongAttempts += 1;
+      this.quizOneShotStreak = 0;
       soundEngine.playQuizWrong();
       // Gently bounce back from locked barrier so player feels it is firmly locked
       player.vel.z = 5.5;
@@ -1973,7 +1980,7 @@ export class TumbleGameEngine {
       };
     }
 
-    // Correct answer! Open this gate for the player and award fast-solve speed bonus + arrival bonus
+    // Correct answer! Open this gate for the player and award fast-solve speed bonus + Jelly Coins!
     player.quizSolvedCount = secIdx + 1;
     this.quizSectionPassCount += 1;
     const speedBonus = this.computeQuizSpeedBonus(
@@ -1985,22 +1992,34 @@ export class TumbleGameEngine {
     const points = Math.max(50, 100 + speedBonus + orderBonus - wrongPenalty);
     player.state.roundScore += points;
 
+    const nextStreak = this.quizWrongAttempts === 0 ? this.quizOneShotStreak + 1 : 0;
+    this.quizOneShotStreak = nextStreak;
+    const coinReward = calculateQuizAnswerCoins({
+      remainingSec: this.quizSectionTimeLeft,
+      limitSec: this.quizSectionTimeLimitSec,
+      wrongAttempts: this.quizWrongAttempts,
+      nextOneShotStreak: nextStreak,
+    });
+    this.quizSessionCoins += coinReward.totalCoins;
+    this.callbacks.onQuizCoinsEarned?.(coinReward.totalCoins, nextStreak);
+
     gate.quizBarrierMesh.visible = false;
     this.quizPromptActive = false;
     soundEngine.playQuizCorrect();
     soundEngine.playGateOpen();
 
+    const streakTag = nextStreak >= 2 ? ` · 🔥 ${nextStreak}연속 원샷!` : '';
     this.statusBanner =
       secIdx < this.activeStage.quizGates.length - 1
-        ? `🎉 ${secIdx + 1}번 정답! +${points}점 · 넓은 대기 광장의 빈 발판 위로 올라가세요!`
-        : `🎉 마지막 10번 정답! +${points}점 (빠른 정답 +${speedBonus}점) 결승선으로 질주!`;
-    this.statusBannerTimer = 3.2;
+        ? `🎉 ${secIdx + 1}번 정답! +${points}점 · +${coinReward.totalCoins}C 획득${streakTag}`
+        : `🎉 마지막 10번 정답! +${points}점 · +${coinReward.totalCoins}C 획득${streakTag} 결승선으로 질주!`;
+    this.statusBannerTimer = 3.5;
     this.flushLocalMotion();
     this.emitHud();
 
     return {
       correct: true,
-      message: `정답입니다! +${points}점`,
+      message: `정답입니다! +${points}점 · +${coinReward.totalCoins}C`,
       pointsAwarded: points,
     };
   }
@@ -2015,6 +2034,11 @@ export class TumbleGameEngine {
     if (!stage || stage.stageId !== 'quiz_relay') return;
     const gate = stage.quizGates[nextIdx];
     if (!gate) return;
+
+    const localPlayer = this.runners.find((r) => r.state.isPlayer);
+    if (localPlayer && localPlayer.quizSolvedCount < nextIdx) {
+      this.quizOneShotStreak = 0;
+    }
 
     this.quizSectionIdx = nextIdx;
     this.quizSubPhase = 'align_countdown';
@@ -5441,6 +5465,14 @@ export class TumbleGameEngine {
         totalRunners: activeRunners.length,
         solvedCount: playerRunner?.quizSolvedCount || 0,
         wrongAttempts: this.quizWrongAttempts,
+        oneShotStreak: this.quizOneShotStreak,
+        coinRewardPreview: calculateQuizAnswerCoins({
+          remainingSec: this.quizSectionTimeLeft,
+          limitSec: this.quizSectionTimeLimitSec,
+          wrongAttempts: this.quizWrongAttempts,
+          nextOneShotStreak: this.quizWrongAttempts === 0 ? this.quizOneShotStreak + 1 : 0,
+        }).totalCoins,
+        sessionCoinsEarned: this.quizSessionCoins,
       };
     }
 

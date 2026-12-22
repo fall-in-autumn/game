@@ -24,7 +24,7 @@
         },
         "pattern": {
           "type": "string",
-          "enum": ["solid", "twotone", "stripe", "star"]
+          "enum": ["solid", "twotone", "stripe", "star", "checker", "heart", "lightning", "galaxy"]
         },
         "patternColor": {
           "type": "string",
@@ -34,11 +34,11 @@
         },
         "visorStyle": {
           "type": "string",
-          "enum": ["classic", "happy", "cool", "wink"]
+          "enum": ["classic", "happy", "cool", "wink", "star_eyes", "heart_eyes", "cyber", "laser"]
         },
         "hatType": {
           "type": "string",
-          "enum": ["none", "crown", "cap", "antenna", "halo", "horns"]
+          "enum": ["none", "crown", "cap", "antenna", "halo", "horns", "cat_ears", "propeller", "party_hat", "wizard", "astronaut", "diamond_crown"]
         },
         "crowns": {
           "type": "integer",
@@ -67,6 +67,14 @@
         "bestRaceMs": {
           "type": "integer",
           "description": "Fastest race finish time in milliseconds (0 if unset)"
+        },
+        "coins": {
+          "type": "integer",
+          "description": "Jelly Coins earned from quiz answers and match rewards for unlocking cosmetics"
+        },
+        "unlockedItems": {
+          "type": "array",
+          "description": "List of unlocked premium shop item keys (max 64)"
         },
         "createdAt": {
           "type": "string",
@@ -120,7 +128,7 @@
         },
         "hatType": {
           "type": "string",
-          "enum": ["none", "crown", "cap", "antenna", "halo", "horns"]
+          "enum": ["none", "crown", "cap", "antenna", "halo", "horns", "cat_ears", "propeller", "party_hat", "wizard", "astronaut", "diamond_crown"]
         },
         "crowns": {
           "type": "integer"
@@ -351,7 +359,7 @@
         },
         "pattern": {
           "type": "string",
-          "enum": ["solid", "twotone", "stripe", "star"]
+          "enum": ["solid", "twotone", "stripe", "star", "checker", "heart", "lightning", "galaxy"]
         },
         "patternColor": {
           "type": "string",
@@ -361,11 +369,11 @@
         },
         "visorStyle": {
           "type": "string",
-          "enum": ["classic", "happy", "cool", "wink"]
+          "enum": ["classic", "happy", "cool", "wink", "star_eyes", "heart_eyes", "cyber", "laser"]
         },
         "hatType": {
           "type": "string",
-          "enum": ["none", "crown", "cap", "antenna", "halo", "horns"]
+          "enum": ["none", "crown", "cap", "antenna", "halo", "horns", "cat_ears", "propeller", "party_hat", "wizard", "astronaut", "diamond_crown"]
         },
         "teamId": {
           "type": "integer"

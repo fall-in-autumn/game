@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Clock, Lock, Send, Zap } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Clock, Coins, Flame, Lock, Send, Zap } from 'lucide-react';
 import { QuizHudState } from '../game/types';
 
 interface QuizGateModalProps {
@@ -105,7 +105,17 @@ export const QuizGateModal: React.FC<QuizGateModalProps> = ({
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {quizState.oneShotStreak >= 1 && quizState.wrongAttempts === 0 && (
+              <span className="font-mono-num flex items-center gap-1 rounded-lg border border-orange-400/50 bg-orange-500/20 px-2 py-1 text-[11px] font-black text-orange-200">
+                <Flame className="h-3.5 w-3.5 text-orange-400" />
+                {quizState.oneShotStreak}연속 원샷
+              </span>
+            )}
+            <span className="font-mono-num flex items-center gap-1 rounded-lg border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-black text-amber-200">
+              <Coins className="h-3.5 w-3.5 text-amber-300" />
+              +{quizState.coinRewardPreview}C
+            </span>
             <span className="font-mono-num flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[11px] font-black text-emerald-300">
               <Zap className="h-3.5 w-3.5 text-amber-300" />
               +{100 + quizState.speedBonusPreview}점
@@ -140,8 +150,8 @@ export const QuizGateModal: React.FC<QuizGateModalProps> = ({
           </p>
           <p className="mt-1.5 text-xs font-medium text-slate-400">
             {quizState.sectionIndex < quizState.totalSections - 1
-              ? `정답 시 +${100 + quizState.speedBonusPreview}점! 통과 후 넓은 대기 공간의 빈 발판 위에 올라가 다음 출발을 기다리세요.`
-              : `마지막 10번 문제! 정답 시 +${100 + quizState.speedBonusPreview}점 획득 후 결승선으로 질주하세요!`}
+              ? `정답 시 +${100 + quizState.speedBonusPreview}점 · 젤리 코인 +${quizState.coinRewardPreview}C! 틀리지 않고 연속으로 맞히면 코인 보너스가 커집니다.`
+              : `마지막 10번 문제! 정답 시 +${100 + quizState.speedBonusPreview}점 · 젤리 코인 +${quizState.coinRewardPreview}C 획득 후 결승선으로 질주하세요!`}
           </p>
 
           {/* Answer Input Area */}

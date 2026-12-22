@@ -258,9 +258,37 @@ export function detectRecommendedGraphicsQuality(): GraphicsQuality {
   return 'high';
 }
 
-export type PatternType = 'solid' | 'twotone' | 'stripe' | 'star';
-export type VisorStyle = 'classic' | 'happy' | 'cool' | 'wink';
-export type HatType = 'none' | 'crown' | 'cap' | 'antenna' | 'halo' | 'horns';
+export type PatternType =
+  | 'solid'
+  | 'twotone'
+  | 'stripe'
+  | 'star'
+  | 'checker'
+  | 'heart'
+  | 'lightning'
+  | 'galaxy';
+export type VisorStyle =
+  | 'classic'
+  | 'happy'
+  | 'cool'
+  | 'wink'
+  | 'star_eyes'
+  | 'heart_eyes'
+  | 'cyber'
+  | 'laser';
+export type HatType =
+  | 'none'
+  | 'crown'
+  | 'cap'
+  | 'antenna'
+  | 'halo'
+  | 'horns'
+  | 'cat_ears'
+  | 'propeller'
+  | 'party_hat'
+  | 'wizard'
+  | 'astronaut'
+  | 'diamond_crown';
 
 export interface CharacterAppearance {
   bodyColor: string;
@@ -428,6 +456,9 @@ export interface QuizHudState {
   totalRunners: number;
   solvedCount: number;
   wrongAttempts: number;
+  oneShotStreak: number;
+  coinRewardPreview: number;
+  sessionCoinsEarned: number;
 }
 
 export interface MinimapRect {
@@ -536,6 +567,8 @@ export interface UserProfileDoc {
   matchesPlayed: number;
   roundsQualified: number;
   bestRaceMs: number;
+  coins: number;
+  unlockedItems: string[];
 }
 
 export interface LeaderboardEntryDoc {

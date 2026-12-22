@@ -6,7 +6,9 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Coins,
   Eye,
+  Flame,
   LogOut,
   Trophy,
   UserMinus,
@@ -231,11 +233,25 @@ export const GameHud: React.FC<GameHudProps> = ({
                     ? '대기 발판 탑승'
                     : `발판 탑승 ${quiz.padReadyCount}/${quiz.totalRunners}명 · 내 점수`}
                 </span>
-                <span className="font-mono-num text-lg font-extrabold text-white">
-                  {hud.isSpectator
-                    ? `${quiz.padReadyCount} / ${quiz.totalRunners}명`
-                    : `${hud.playerRoundScore}점 · ${quiz.solvedCount}/${quiz.totalSections}문제`}
-                </span>
+                <div className="flex items-center justify-end gap-2">
+                  <span className="font-mono-num text-lg font-extrabold text-white">
+                    {hud.isSpectator
+                      ? `${quiz.padReadyCount} / ${quiz.totalRunners}명`
+                      : `${hud.playerRoundScore}점 · ${quiz.solvedCount}/${quiz.totalSections}`}
+                  </span>
+                  {!hud.isSpectator && (
+                    <span className="font-mono-num inline-flex items-center gap-1 rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-xs font-black text-amber-300">
+                      <Coins className="h-3 w-3" />
+                      +{quiz.sessionCoinsEarned}C
+                    </span>
+                  )}
+                  {!hud.isSpectator && quiz.oneShotStreak >= 2 && (
+                    <span className="font-mono-num inline-flex items-center gap-0.5 rounded-md border border-orange-400/40 bg-orange-500/20 px-1.5 py-0.5 text-[11px] font-black text-orange-200">
+                      <Flame className="h-3 w-3 text-orange-400" />
+                      {quiz.oneShotStreak}연속
+                    </span>
+                  )}
+                </div>
               </div>
             ) : isTeamMode ? (
               <div className="flex max-w-[300px] flex-wrap items-center justify-end gap-x-3 gap-y-1">

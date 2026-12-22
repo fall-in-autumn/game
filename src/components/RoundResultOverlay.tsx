@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRight, Crown, Home, RotateCcw } from 'lucide-react';
+import { ArrowRight, Coins, Crown, Home, RotateCcw } from 'lucide-react';
 import { GamePhase, getGameModeLabel, isKnockoutMode, RoundSummary, STAGE_MAP, TEAMS } from '../game/types';
 
 interface RoundResultOverlayProps {
@@ -9,6 +9,8 @@ interface RoundResultOverlayProps {
   isRoomMode?: boolean;
   isRoomHost?: boolean;
   isSpectator?: boolean;
+  earnedCoins?: number;
+  totalCoins?: number;
   onNextRound: () => void;
   onShowPodium: () => void;
   onRematch: () => void;
@@ -22,6 +24,8 @@ export const RoundResultOverlay: React.FC<RoundResultOverlayProps> = ({
   isRoomMode = false,
   isRoomHost = false,
   isSpectator = false,
+  earnedCoins = 0,
+  totalCoins = 0,
   onNextRound,
   onShowPodium,
   onRematch,
@@ -186,6 +190,20 @@ export const RoundResultOverlay: React.FC<RoundResultOverlayProps> = ({
 
           {!isSpectator && (
             <div className="flex items-center gap-5 text-right">
+              {earnedCoins > 0 && (
+                <div className="rounded-xl border border-amber-400/40 bg-amber-500/15 px-3 py-1.5">
+                  <span className="flex items-center justify-end gap-1 text-[11px] font-bold text-amber-200">
+                    <Coins className="h-3.5 w-3.5 text-amber-400" />
+                    획득 젤리 코인
+                  </span>
+                  <span className="font-mono-num text-lg font-black text-amber-300">
+                    +{earnedCoins.toLocaleString()} C
+                  </span>
+                  <span className="block font-mono-num text-[10px] font-semibold text-amber-200/80">
+                    보유 {totalCoins.toLocaleString()} C
+                  </span>
+                </div>
+              )}
               <div>
                 <span className="block text-xs text-slate-400">라운드 점수</span>
                 <span className="font-mono-num text-lg font-bold text-white">
@@ -402,11 +420,15 @@ export const RoundResultOverlay: React.FC<RoundResultOverlayProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 px-6 py-4">
           <div className="text-xs text-slate-400">
             {isRoomMode && !isRoomHost
-              ? '교사가 다음 라운드 또는 대기실 이동을 누를 때까지 기다려 주세요.'
+              ? earnedCoins > 0
+                ? '로비 옷장 상점에서 획득한 코인으로 캐릭터를 꾸며보세요! (교사의 다음 진행 대기 중)'
+                : '교사가 다음 라운드 또는 대기실 이동을 누를 때까지 기다려 주세요.'
               : syncingResult
               ? '온라인 리더보드에 기록을 저장하는 중...'
               : summary.isFinalRound || summary.matchEndedEarly
-              ? '매치가 완료되었습니다'
+              ? earnedCoins > 0
+                ? '매치 완료! 로비 옷장에서 획득한 젤리 코인으로 새 코스튬을 해금해 보세요.'
+                : '매치가 완료되었습니다'
               : `다음 라운드(${summary.roundIndex + 2}/${summary.totalRounds})로 진출할 준비가 되었습니다`}
           </div>
 
