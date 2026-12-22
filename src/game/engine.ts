@@ -91,6 +91,8 @@ interface RunnerEntity {
   quizAiThinking: boolean;
   onWaitingPadId: number | null;
   quizWaypointIdx: number;
+  quizLockX?: number;
+  quizLockZ?: number;
 }
 
 interface ConfettiPiece {
@@ -254,6 +256,7 @@ export class TumbleGameEngine {
   private quizSectionPassCount = 0;
   private quizWrongAttempts = 0;
   private quizPromptActive = false;
+  private quizAllReadyTimer = 0;
 
   // Camera state
   private camYaw = 0;
@@ -660,8 +663,11 @@ export class TumbleGameEngine {
 
   public triggerPlayerDive(): void {
     const player = this.runners.find((r) => r.state.isPlayer);
+    const quizAlignLocked =
+      this.activeStage?.stageId === 'quiz_relay' && this.quizSubPhase === 'align_countdown';
     const canDive =
-      this.phase === 'playing' || (this.phase === 'lobby' && !this.wardrobePreviewActive);
+      (this.phase === 'playing' && !quizAlignLocked) ||
+      (this.phase === 'lobby' && !this.wardrobePreviewActive);
     if (
       player &&
       canDive &&
@@ -1907,7 +1913,25 @@ export class TumbleGameEngine {
     this.quizSectionPassCount = 0;
     this.quizWrongAttempts = 0;
     this.quizPromptActive = false;
+    this.quizAllReadyTimer = 0;
     this.keys.clear();
+
+    // Capture each runner's claimed waiting pad BEFORE resetting pads so fast solvers KEEP their advantageous spot!
+    const claimedPadPosByRunner = new Map<string, { x: number; y: number; z: number }>();
+    if (nextIdx > 0) {
+      const prevGate = stage.quizGates[nextIdx - 1];
+      if (prevGate) {
+        const padById = new Map(prevGate.nextWaitingPads.map((p) => [p.id, p]));
+        for (const r of this.runners) {
+          if (r.onWaitingPadId !== null) {
+            const pad = padById.get(r.onWaitingPadId);
+            if (pad) {
+              claimedPadPosByRunner.set(r.state.id, { x: pad.x, y: pad.y, z: pad.z });
+            }
+          }
+        }
+      }
+    }
 
     // Update barrier visibility & reset waiting pad occupancy across all 10 gates
     stage.quizGates.forEach((g, idx) => {
@@ -1923,18 +1947,43 @@ export class TumbleGameEngine {
         pad.ringMat.color.setHex(0x38bdf8);
         pad.ringMat.emissive.setHex(0x0ea5e9);
         pad.coreMat.emissive.setHex(0x0284c7);
+        const lowRing = pad.ringMesh.userData.__lowMat as THREE.MeshLambertMaterial | undefined;
+        if (lowRing) {
+          lowRing.color.setHex(0x38bdf8);
+          lowRing.emissive.setHex(0x0ea5e9);
+        }
       });
     });
 
-    // Align EVERY active runner cleanly on the EXACT SAME STARTING LINE on this section's spacious 36x22 plaza!
+    // Place runners: fast solvers KEEP their exact claimed waiting pad spot; late/missed runners align behind them!
     const activeRunners = this.runners.filter((r) => !r.state.eliminated);
+    let fallbackIdx = 0;
     activeRunners.forEach((r, idx) => {
-      const col = idx % 10;
-      const row = Math.floor(idx / 10);
-      const lineX = gate.waitCenterX + (col - 4.5) * 3.0;
-      const lineY = gate.waitY + 0.15;
-      const lineZ = gate.waitCenterZ - 5.2 + row * 2.2;
+      const preserved = claimedPadPosByRunner.get(r.state.id);
+      let lineX: number;
+      let lineY: number;
+      let lineZ: number;
+      if (preserved) {
+        lineX = preserved.x;
+        lineY = preserved.y + 0.15;
+        lineZ = preserved.z;
+      } else if (nextIdx === 0) {
+        const col = idx % 10;
+        const row = Math.floor(idx / 10);
+        lineX = gate.waitCenterX + (col - 4.5) * 3.0;
+        lineY = gate.waitY + 0.15;
+        lineZ = gate.waitCenterZ - 5.2 + row * 2.2;
+      } else {
+        const col = fallbackIdx % 10;
+        const row = Math.floor(fallbackIdx / 10);
+        fallbackIdx += 1;
+        lineX = gate.waitCenterX + (col - 4.5) * 3.0;
+        lineY = gate.waitY + 0.15;
+        lineZ = gate.waitCenterZ + 6.4 + row * 2.0;
+      }
       r.pos.set(lineX, lineY, lineZ);
+      r.quizLockX = lineX;
+      r.quizLockZ = lineZ;
       r.vel.set(0, 0, 0);
       r.yaw = Math.PI;
       r.grounded = true;
@@ -1955,7 +2004,7 @@ export class TumbleGameEngine {
 
     this.camYaw = 0;
     if (!preserveBanner) {
-      this.statusBanner = `STAGE ${nextIdx + 1} / 10 · ${gate.themeName} 전원 동시 출발!`;
+      this.statusBanner = `STAGE ${nextIdx + 1} / 10 · ${gate.themeName} 출발 준비!`;
       this.statusBannerTimer = 2.6;
     }
     this.flushLocalMotion();
@@ -2043,7 +2092,7 @@ export class TumbleGameEngine {
             r.onWaitingPadId = pad.id;
             if (r.state.isPlayer) {
               soundEngine.playRingCollect();
-              this.statusBanner = `✅ 대기 발판 탑승 완료! 제한시간 종료 시 전원 동시 출발합니다`;
+              this.statusBanner = `✅ 대기 발판 확보 완료! 이 자리에서 다음 관문을 출발합니다`;
               this.statusBannerTimer = 2.4;
               this.emitHud();
             }
@@ -2052,22 +2101,53 @@ export class TumbleGameEngine {
         }
       }
 
-      // 3. Animate waiting pad glow (Emerald = Occupied, Pulsing Cyan = Open)
+      // 3. Animate waiting pad glow (Emerald = Occupied/Protected, Pulsing Cyan = Open)
       const openPulse = 0.5 + Math.sin(this.elapsed * 4.5) * 0.25;
       for (const pad of waitingPads) {
+        const lowRing = pad.ringMesh.userData.__lowMat as THREE.MeshLambertMaterial | undefined;
         if (pad.occupantId !== null) {
           pad.ringMat.color.setHex(0x34d399);
           pad.ringMat.emissive.setHex(0x10b981);
           pad.ringMat.emissiveIntensity = 0.9;
           pad.coreMat.emissive.setHex(0x059669);
           pad.coreMat.emissiveIntensity = 0.55;
+          if (lowRing) {
+            lowRing.color.setHex(0x34d399);
+            lowRing.emissive.setHex(0x10b981);
+          }
         } else {
           pad.ringMat.color.setHex(0x38bdf8);
           pad.ringMat.emissive.setHex(0x0ea5e9);
           pad.ringMat.emissiveIntensity = openPulse;
           pad.coreMat.emissive.setHex(0x0284c7);
           pad.coreMat.emissiveIntensity = 0.22;
+          if (lowRing) {
+            lowRing.color.setHex(0x38bdf8);
+            lowRing.emissive.setHex(0x0ea5e9);
+          }
         }
+      }
+
+      // 4. Instant Advance: if ALL active participants are standing on waiting pads, advance right away!
+      const allOnPads =
+        activeRunners.length > 0 &&
+        activeRunners.every((r) => r.quizSolvedCount > secIdx && r.onWaitingPadId !== null);
+      if (allOnPads) {
+        if (this.quizAllReadyTimer === 0) {
+          soundEngine.playQualify();
+          this.statusBanner = '🎉 전원 대기 발판 탑승 완료! 바로 다음 관문으로 출발합니다!';
+          this.statusBannerTimer = 2.6;
+          this.emitHud();
+        }
+        this.quizAllReadyTimer += dt;
+        if (this.quizAllReadyTimer >= 0.55) {
+          this.quizAllReadyTimer = 0;
+          this.quizPromptActive = false;
+          this.beginQuizSection(secIdx + 1, true);
+          return;
+        }
+      } else {
+        this.quizAllReadyTimer = 0;
       }
     }
 
@@ -3121,9 +3201,15 @@ export class TumbleGameEngine {
       if (runner.shieldTimer > 0) runner.shieldTimer = Math.max(0, runner.shieldTimer - dt);
       this.updateRunnerBuffVisuals(runner);
 
-      // Desired movement input
+      // Desired movement input (completely locked horizontally during Quiz Relay countdown!)
+      const isQuizAlignLocked =
+        stage.stageId === 'quiz_relay' && this.quizSubPhase === 'align_countdown';
       _moveDir.set(0, 0, 0);
-      if (runner.state.isPlayer) {
+      if (isQuizAlignLocked) {
+        runner.vel.x = 0;
+        runner.vel.z = 0;
+        runner.diveTimer = 0;
+      } else if (runner.state.isPlayer) {
         let ix = this.touchMoveX;
         let iz = this.touchMoveZ;
         if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) iz -= 1;
@@ -3203,30 +3289,23 @@ export class TumbleGameEngine {
       // Resolve collectible rings & crown goal
       this.resolveGoalsAndPickups(runner, stage, stageMeta.category);
 
-      // Quiz Relay physical barrier enforcement (Start Gate, Locked Quiz Gate, Spacious Next Waiting Plaza)
+      // Quiz Relay physical barrier enforcement (Start Gate, Locked Countdown Position, Exclusive Waiting Pads)
       if (stage.stageId === 'quiz_relay') {
         const curGate = stage.quizGates[this.quizSectionIdx];
         const nextGate = stage.quizGates[this.quizSectionIdx + 1];
         if (curGate) {
           if (this.quizSubPhase === 'align_countdown') {
-            // Hold all runners cleanly inside the spacious starting plaza behind the starting gate
-            const minZ = curGate.startGateZ + 0.7;
-            if (runner.pos.z < minZ) {
-              runner.pos.z = minZ;
-              runner.vel.z = Math.max(0, runner.vel.z);
+            // Completely freeze runner at their claimed starting/waiting pad position until countdown reaches 0!
+            if (runner.quizLockX !== undefined && runner.quizLockZ !== undefined) {
+              runner.pos.x = runner.quizLockX;
+              runner.pos.z = runner.quizLockZ;
             }
-            const minX = curGate.waitCenterX - (curGate.plazaHalfW - 0.6);
-            const maxX = curGate.waitCenterX + (curGate.plazaHalfW - 0.6);
-            if (runner.pos.x < minX) {
-              runner.pos.x = minX;
-              runner.vel.x = Math.max(0, runner.vel.x);
-            } else if (runner.pos.x > maxX) {
-              runner.pos.x = maxX;
-              runner.vel.x = Math.min(0, runner.vel.x);
-            }
+            runner.vel.x = 0;
+            runner.vel.z = 0;
+            runner.yaw = Math.PI;
           } else {
             if (runner.quizSolvedCount <= this.quizSectionIdx) {
-              // CANNOT PASS Quiz Gate until answering correctly! (Only blocks at gate entrance so sideways switchbacks stay free)
+              // CANNOT PASS Quiz Gate until answering correctly!
               const lockZ = curGate.quizGateZ + 0.85;
               if (
                 runner.pos.z < lockZ &&
@@ -3242,6 +3321,28 @@ export class TumbleGameEngine {
               if (runner.pos.z < nextHoldZ) {
                 runner.pos.z = nextHoldZ;
                 runner.vel.z = Math.max(0, runner.vel.z);
+              }
+            }
+
+            // Exclusive Waiting Pad Force-Field: once occupied, NO OTHER runner can step onto that pad until the owner leaves!
+            for (const pad of curGate.nextWaitingPads) {
+              if (pad.occupantId === null || pad.occupantId === runner.state.id) continue;
+              if (Math.abs(runner.pos.y - pad.y) > 2.6) continue;
+              const dx = runner.pos.x - pad.x;
+              const dz = runner.pos.z - pad.z;
+              const shieldR = pad.radius + 0.62;
+              const distSq = dx * dx + dz * dz;
+              if (distSq < shieldR * shieldR) {
+                const dist = Math.sqrt(distSq);
+                const nx = dist > 0.001 ? dx / dist : 0;
+                const nz = dist > 0.001 ? dz / dist : 1;
+                runner.pos.x = pad.x + nx * (shieldR + 0.05);
+                runner.pos.z = pad.z + nz * (shieldR + 0.05);
+                const vn = runner.vel.x * nx + runner.vel.z * nz;
+                if (vn < 0) {
+                  runner.vel.x -= vn * nx;
+                  runner.vel.z -= vn * nz;
+                }
               }
             }
           }
@@ -3309,35 +3410,54 @@ export class TumbleGameEngine {
       );
     }
 
-    // Soft runner-to-runner body bumping
-    for (let i = 0; i < this.runners.length; i++) {
-      const a = this.runners[i];
-      if (a.state.eliminated || a.state.finished) continue;
-      for (let j = i + 1; j < this.runners.length; j++) {
-        const b = this.runners[j];
-        if (b.state.eliminated || b.state.finished) continue;
-        if (Math.abs(a.pos.y - b.pos.y) > 1.3) continue;
-        const dx = b.pos.x - a.pos.x;
-        const dz = b.pos.z - a.pos.z;
-        const distSq = dx * dx + dz * dz;
-        const minDist = 0.96;
-        if (distSq > 0.0001 && distSq < minDist * minDist) {
-          const dist = Math.sqrt(distSq);
-          const overlap = (minDist - dist) * 0.5;
-          const nx = dx / dist;
-          const nz = dz / dist;
-          a.pos.x -= nx * overlap;
-          a.pos.z -= nz * overlap;
-          b.pos.x += nx * overlap;
-          b.pos.z += nz * overlap;
-          const aShield = a.shieldTimer > 0;
-          const bShield = b.shieldTimer > 0;
-          const pushA = bShield && !aShield ? 7.2 : aShield && !bShield ? 0.6 : 2.4;
-          const pushB = aShield && !bShield ? 7.2 : bShield && !aShield ? 0.6 : 2.4;
-          a.vel.x -= nx * pushA * dt * 10;
-          a.vel.z -= nz * pushA * dt * 10;
-          b.vel.x += nx * pushB * dt * 10;
-          b.vel.z += nz * pushB * dt * 10;
+    // Soft runner-to-runner body bumping (never displace runners locked in countdown or safely claiming a waiting pad!)
+    const skipQuizCountdownBump =
+      stage.stageId === 'quiz_relay' && this.quizSubPhase === 'align_countdown';
+    if (!skipQuizCountdownBump) {
+      for (let i = 0; i < this.runners.length; i++) {
+        const a = this.runners[i];
+        if (a.state.eliminated || a.state.finished) continue;
+        for (let j = i + 1; j < this.runners.length; j++) {
+          const b = this.runners[j];
+          if (b.state.eliminated || b.state.finished) continue;
+          if (Math.abs(a.pos.y - b.pos.y) > 1.3) continue;
+          const aOnPad = a.onWaitingPadId !== null;
+          const bOnPad = b.onWaitingPadId !== null;
+          if (aOnPad && bOnPad) continue;
+          const dx = b.pos.x - a.pos.x;
+          const dz = b.pos.z - a.pos.z;
+          const distSq = dx * dx + dz * dz;
+          const minDist = 0.96;
+          if (distSq > 0.0001 && distSq < minDist * minDist) {
+            const dist = Math.sqrt(distSq);
+            const overlap = minDist - dist;
+            const nx = dx / dist;
+            const nz = dz / dist;
+            if (aOnPad) {
+              b.pos.x += nx * overlap;
+              b.pos.z += nz * overlap;
+              b.vel.x += nx * 3.0 * dt * 10;
+              b.vel.z += nz * 3.0 * dt * 10;
+            } else if (bOnPad) {
+              a.pos.x -= nx * overlap;
+              a.pos.z -= nz * overlap;
+              a.vel.x -= nx * 3.0 * dt * 10;
+              a.vel.z -= nz * 3.0 * dt * 10;
+            } else {
+              a.pos.x -= nx * overlap * 0.5;
+              a.pos.z -= nz * overlap * 0.5;
+              b.pos.x += nx * overlap * 0.5;
+              b.pos.z += nz * overlap * 0.5;
+              const aShield = a.shieldTimer > 0;
+              const bShield = b.shieldTimer > 0;
+              const pushA = bShield && !aShield ? 7.2 : aShield && !bShield ? 0.6 : 2.4;
+              const pushB = aShield && !bShield ? 7.2 : bShield && !aShield ? 0.6 : 2.4;
+              a.vel.x -= nx * pushA * dt * 10;
+              a.vel.z -= nz * pushA * dt * 10;
+              b.vel.x += nx * pushB * dt * 10;
+              b.vel.z += nz * pushB * dt * 10;
+            }
+          }
         }
       }
     }
@@ -3617,7 +3737,14 @@ export class TumbleGameEngine {
     let nearPlayer = caster.state.isPlayer;
 
     for (const target of this.runners) {
-      if (target === caster || target.state.eliminated || target.state.finished) continue;
+      if (
+        target === caster ||
+        target.state.eliminated ||
+        target.state.finished ||
+        target.onWaitingPadId !== null
+      ) {
+        continue;
+      }
       const dx = target.pos.x - caster.pos.x;
       const dy = target.pos.y - caster.pos.y;
       const dz = target.pos.z - caster.pos.z;

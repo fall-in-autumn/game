@@ -307,7 +307,7 @@ export const GameHud: React.FC<GameHudProps> = ({
           <div className="flex flex-col items-center">
             <div className="hud-panel-strong rounded-2xl border border-sky-400/50 px-5 py-2 text-center">
               <p className="font-display text-sm font-black text-sky-300">
-                STAGE {quiz.sectionIndex + 1} / {quiz.totalSections} · {quiz.sectionThemeName} · 전원 동시 출발!
+                STAGE {quiz.sectionIndex + 1} / {quiz.totalSections} · {quiz.sectionThemeName} · 자리 고정 후 동시 출발!
               </p>
             </div>
             {quiz.alignCountdown > 0 && (
@@ -335,15 +335,14 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <div className="flex items-center gap-2 text-xs font-extrabold text-emerald-200">
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
                   <span>
-                    대기 발판 탑승 완료! ({quiz.padReadyCount}/{quiz.totalRunners}명 탑승 ·{' '}
-                    {quiz.sectionTimeLeftSec}초 후 전원 동시 출발)
+                    대기 발판 선점 보호 중! ({quiz.padReadyCount}/{quiz.totalRunners}명 탑승 · 전원 탑승 시 즉시 출발 / 최대 {quiz.sectionTimeLeftSec}초)
                   </span>
                 </div>
               ) : (
                 <div className="flex items-center gap-2 text-xs font-extrabold text-amber-200">
                   <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                   <span>
-                    빈 대기 발판 위에 올라가세요! 미탑승 시 -30점 감점 ({quiz.sectionTimeLeftSec}초 남음)
+                    빈 대기 발판 위에 올라가 유리한 자리를 선점하세요! 미탑승 시 -30점 ({quiz.sectionTimeLeftSec}초 남음)
                   </span>
                 </div>
               )}
@@ -356,7 +355,7 @@ export const GameHud: React.FC<GameHudProps> = ({
           quiz.sectionIndex < quiz.totalSections - 1 && (
             <div className="hud-panel-strong mt-2 flex items-center gap-2 rounded-xl border border-sky-400/40 px-3.5 py-2 text-xs">
               <span className="font-bold text-sky-200">
-                대기 발판 탑승 {quiz.padReadyCount}/{quiz.totalRunners}명 · {quiz.sectionTimeLeftSec}초 후 전원 동시 출발
+                대기 발판 탑승 {quiz.padReadyCount}/{quiz.totalRunners}명 · 전원 탑승 시 즉시 출발 (남은 시간 {quiz.sectionTimeLeftSec}초)
               </span>
             </div>
           )}
